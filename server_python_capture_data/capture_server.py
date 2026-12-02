@@ -1,21 +1,21 @@
 # =============================================================================
-# Servidor de Captura de Gestos — WebSocket → CSV por etiqueta
+# Gesture capture server: WebSocket → one CSV per label
 #
-# Etiquetas disponibles:
+# Labels (keyboard):
 #   ↑  → arriba      ↓  → abajo
 #   ←  → izquierda   →  → derecha
-#   SPACE → reposo   ESC → salir
+#   SPACE → reposo   ESC → quit
 #
-# Cada etiqueta genera y escribe en su propio archivo CSV:
+# Each label is written to its own CSV file:
 #   data_arriba.csv, data_abajo.csv, data_izquierda.csv,
 #   data_derecha.csv, data_reposo.csv
 #
-# Dependencias:
+# Dependencies:
 #   pip install websockets pynput
 #
-# Uso:
+# Usage:
 #   python capture_server.py
-#   (Ejecutar ANTES de encender el ESP32-S3)
+#   (start it BEFORE powering the ESP32-S3)
 # =============================================================================
 
 import asyncio
@@ -26,10 +26,10 @@ from datetime import datetime
 from pynput import keyboard
 from collections import deque
 
-# ── Configuración ─────────────────────────────────────────────────────────────
+# ── Configuration ─────────────────────────────────────────────────────────────
 SAMPLE_RATE  = 100
-WINDOW_SIZE  = 100   # muestras = 1 segundo a 100 Hz
-STEP_SIZE    = 50    # 50% solapamiento
+WINDOW_SIZE  = 100   # samples = 1 second at 100 Hz
+STEP_SIZE    = 50    # 50% overlap
 
 LABELS = {
     keyboard.Key.up:    "arriba",
@@ -44,20 +44,20 @@ AXES     = ["ax", "ay", "az", "gx", "gy", "gz"]
 
 HEADER = [f"{ax}_{i}" for i in range(WINDOW_SIZE) for ax in AXES]
 
-# ── Estado global ─────────────────────────────────────────────────────────────
+# ── Global state ─────────────────────────────────────────────────────────────
 buffer        = deque(maxlen=WINDOW_SIZE)
 pending_label = None
 
-# Contadores por etiqueta para feedback en consola
+# Per-label counters for console feedback
 counters = {name: 0 for name in LABELS.values()}
 
-# Escritores CSV — uno por etiqueta, abiertos en modo append
+# CSV writers, one per label, opened in append mode
 csv_writers  = {}
 csv_files    = {}
 
-# ── Gestión de archivos CSV ───────────────────────────────────────────────────
+# ── CSV file handling ───────────────────────────────────────────────────
 def get_writer(label: str):
-    """Devuelve el csv.writer para la etiqueta dada, creándolo si no existe."""
+    """Return the csv.writer for a label, creating the file if needed."""
     if label in csv_writers:
         return csv_writers[label]
 
@@ -69,13 +69,13 @@ def get_writer(label: str):
 
     if not file_exists:
         writer.writerow(HEADER)
-        print(f"[CSV] Creado: {filepath}")
+        print(f"[CSV] Created: {filepath}")
     else:
-        # Contar muestras existentes para mostrar en el arranque
+        # Count existing samples to report at startup
         with open(filepath, "r") as tmp:
-            existing = sum(1 for _ in tmp) - 1  # restar header
+            existing = sum(1 for _ in tmp) - 1  # minus the header
         counters[label] = max(existing, 0)
-        print(f"[CSV] Abierto (existente): {filepath} — {counters[label]} muestras previas")
+        print(f"[CSV] Opened (existing): {filepath}, {counters[label]} previous samples")
 
     csv_files[label]   = f
     csv_writers[label] = writer
@@ -83,13 +83,13 @@ def get_writer(label: str):
 
 def save_window(label: str):
     if len(buffer) < WINDOW_SIZE:
-        print(f"[WARN] Buffer incompleto ({len(buffer)}/{WINDOW_SIZE}) — descartado")
+        print(f"[WARN] Incomplete buffer ({len(buffer)}/{WINDOW_SIZE}), discarded")
         return
 
     row = [v for sample in list(buffer) for v in sample]
     writer = get_writer(label)
     writer.writerow(row)
-    csv_files[label].flush()   # escribir a disco inmediatamente
+    csv_files[label].flush()   # write to disk immediately
 
     counters[label] += 1
     total = sum(counters.values())
@@ -97,7 +97,7 @@ def save_window(label: str):
           + "  ".join(f"{k}: {v}" for k, v in counters.items())
           + f"   |   total: {total}")
 
-    # Avanzar buffer para solapamiento
+    # Advance the buffer for overlap
     for _ in range(STEP_SIZE):
         if buffer:
             buffer.popleft()
@@ -105,30 +105,30 @@ def save_window(label: str):
 def close_all():
     for label, f in csv_files.items():
         f.close()
-    print("[CSV] Todos los archivos cerrados.")
+    print("[CSV] All files closed.")
 
-# ── Teclado ───────────────────────────────────────────────────────────────────
+# ── Keyboard ───────────────────────────────────────────────────────────────────
 def on_key_press(key):
     global pending_label
     if key in LABELS:
         pending_label = LABELS[key]
-        print(f"[KEY] Etiqueta pendiente → '{pending_label}'")
+        print(f"[KEY] Pending label → '{pending_label}'")
     elif key == keyboard.Key.esc:
-        print("\n[EXIT] ESC recibido — cerrando servidor...")
+        print("\n[EXIT] ESC received, shutting down...")
         close_all()
         os._exit(0)
 
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 async def ws_handler(websocket):
     global pending_label
-    print(f"[CONN] ESP32-S3 conectado desde {websocket.remote_address}")
+    print(f"[CONN] ESP32-S3 connected from {websocket.remote_address}")
 
     try:
         async for message in websocket:
             try:
                 values = tuple(float(x) for x in message.strip().split(","))
                 if len(values) != NUM_AXES:
-                    print(f"[WARN] Se esperaban {NUM_AXES} valores, se recibieron {len(values)}")
+                    print(f"[WARN] Expected {NUM_AXES} values, received {len(values)}")
                     continue
 
                 buffer.append(values)
@@ -138,14 +138,14 @@ async def ws_handler(websocket):
                     pending_label = None
 
             except ValueError:
-                print(f"[WARN] Mensaje malformado: '{message}'")
+                print(f"[WARN] Malformed message: '{message}'")
 
     except websockets.exceptions.ConnectionClosed:
-        print("[CONN] ESP32-S3 desconectado")
+        print("[CONN] ESP32-S3 disconnected")
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 async def main():
-    # Pre-abrir todos los CSV al arranque para mostrar estado inicial
+    # Open every CSV at startup to report the initial state
     for label in LABELS.values():
         get_writer(label)
 
@@ -154,14 +154,14 @@ async def main():
 
     print()
     print("=" * 60)
-    print("  Servidor de Captura de Gestos — WebSocket :8765")
+    print("  Gesture capture server, WebSocket :8765")
     print("=" * 60)
     print("  ↑  arriba      ↓  abajo")
     print("  ←  izquierda   →  derecha")
-    print("  SPACE  reposo  |  ESC  salir")
+    print("  SPACE  reposo  |  ESC  quit")
     print("=" * 60)
-    print(f"  Ventana: {WINDOW_SIZE} muestras @ {SAMPLE_RATE} Hz = {WINDOW_SIZE/SAMPLE_RATE:.1f} s")
-    print(f"  Solapamiento: {STEP_SIZE} muestras (50%)")
+    print(f"  Window: {WINDOW_SIZE} samples @ {SAMPLE_RATE} Hz = {WINDOW_SIZE/SAMPLE_RATE:.1f} s")
+    print(f"  Overlap: {STEP_SIZE} samples (50%)")
     print("=" * 60)
     print()
 

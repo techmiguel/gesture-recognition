@@ -84,7 +84,9 @@ Each CSV row is a flattened sliding window: 100 timesteps × 6 axes = **600 floa
 
 `esp32s3_capture.ino` samples the MPU6050 at 100 Hz using `micros()`-based timing (not `delay()`), converts raw 16-bit ADC counts to physical units in a single I2C transaction (`getMotion6()`), and streams comma-separated readings over WebSocket to port 8765.
 
-`capture_server.py` maintains a circular `deque(maxlen=100)` buffer. When the operator performs a gesture and presses an arrow key or spacebar, it flushes the current 100-sample window to the matching CSV (`data_<label>.csv`) and advances the read pointer by 50 samples (50% overlap via `popleft()` × 50). Overlap doubles effective sample count per capture session without additional physical repetitions.
+`capture_server.py` maintains a circular `deque(maxlen=100)` buffer. When the operator performs a gesture and presses an arrow key or spacebar, it flushes the current 100-sample window to the matching CSV (`data_<label>.csv`) and drops the oldest 50 samples (`popleft()` × 50). Two saved windows therefore share samples only when the keys are pressed less than 1 s apart.
+
+**Overlap in the published dataset, and what it does to the test score.** Comparing each saved window with the previous one in the same CSV: 195 of the 200 `reposo` windows share samples with their neighbour (the space bar was pressed in quick succession), against 1, 2, 0 and 7 for `abajo`, `arriba`, `derecha` and `izquierda`. Because `train.py` splits windows at random, overlapping `reposo` windows land on both sides of the split, so that class's 100 % is optimistic. The directional classes are almost free of overlap, and all three test errors are between them (up/down), so the 98.5 % is not inflated by this in any material way. A split by capture session would remove the doubt.
 
 ---
 
@@ -308,7 +310,7 @@ Perform a gesture, then immediately press the matching key:
 | `Space` | reposo (rest/idle) |
 | `Esc` | quit and flush CSV files |
 
-Each keypress saves one 1-second window (100 samples) with 50% overlap. Aim for ≥ 150 samples per class before training.
+Each keypress saves one 1-second window (100 samples); leave at least 1 s between keypresses so windows do not overlap. Aim for ≥ 150 samples per class before training.
 
 ---
 

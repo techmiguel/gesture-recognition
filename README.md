@@ -5,7 +5,7 @@
 
 # Gesture Recognition — ESP32-S3 + MPU6050 + TFLite Micro
 
-5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.5% test accuracy on 201 held-out samples**, deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap.
+5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.5% test accuracy on 201 held-out samples** (offline holdout, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap.
 
 The pipeline is fully self-contained: a dedicated capture firmware streams 100 Hz IMU data over WebSocket to a Python labeling server; `train.py` trains, evaluates, and exports the model as a C byte array; the inference firmware embeds that array, applies hardcoded Z-score normalization, and writes float32 values directly into `input->data.f[]` — a design constraint that drives the deliberate choice of float32 over int8 quantization.
 
@@ -211,6 +211,8 @@ A `nullptr` return (PSRAM not enabled or not present) causes an immediate halt w
 ### Test accuracy
 
 **98.5%** — 198 correct out of 201 test samples (20% stratified holdout, `random_state=42`).
+
+All data was captured with the MPU6050 in one fixed orientation. The model has not been tested with the sensor mounted any other way, and it is not expected to generalise to another mount without data that covers rotation.
 
 ### Per-class metrics (derived from confusion matrix)
 

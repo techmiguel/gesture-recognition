@@ -1,0 +1,95 @@
+"""Host checks for the published model, dataset and inference firmware.
+
+They run on a PC without the board:
+  - the exported float32 TFLite model reproduces the published holdout score (198/201);
+  - the C array in the inference firmware is byte-for-byte the published .tflite;
+  - the normalization constants and class names hardcoded in the firmware match training.
+"""
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+
+try:
+    from ai_edge_litert.interpreter import Interpreter
+except ImportError:  # full TensorFlow installed instead
+    from tensorflow.lite.python.interpreter import Interpreter
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "server_python_capture_data"
+FW = ROOT / "esp32s3_inference"
+LABELS = ["arriba", "abajo", "izquierda", "derecha", "reposo"]  # same list as train.py
+WINDOW, AXES = 100, 6
+
+
+@pytest.fixture(scope="module")
+def dataset():
+    X, labels = [], []
+    for label in LABELS:
+        values = pd.read_csv(DATA / f"data_{label}.csv").values.astype(np.float32)
+        X.append(values)
+        labels += [label] * len(values)
+    X = np.concatenate(X).reshape(-1, WINDOW, AXES)
+    le = LabelEncoder().fit(LABELS)
+    return X, le.transform(labels), le
+
+
+@pytest.fixture(scope="module")
+def norm():
+    p = np.load(DATA / "norm_params.npz")
+    return p["mean"].reshape(AXES), p["std"].reshape(AXES)
+
+
+def predict(X, mean, std):
+    interp = Interpreter(model_path=str(DATA / "gesture_model_float32.tflite"))
+    interp.allocate_tensors()
+    inp, out = interp.get_input_details()[0], interp.get_output_details()[0]
+    assert inp["dtype"] == np.float32, "the firmware writes input->data.f[]: the model must stay float32"
+    probs = []
+    for x in (X - mean) / (std + 1e-8):
+        interp.set_tensor(inp["index"], x[None].astype(np.float32))
+        interp.invoke()
+        probs.append(interp.get_tensor(out["index"])[0])
+    return np.array(probs)
+
+
+def test_csv_layout_is_timestep_major():
+    header = (DATA / "data_abajo.csv").open(encoding="utf-8").readline().strip().split(",")
+    assert len(header) == WINDOW * AXES
+    assert header[:7] == ["ax_0", "ay_0", "az_0", "gx_0", "gy_0", "gz_0", "ax_1"]
+
+
+def test_holdout_accuracy_matches_readme(dataset, norm):
+    X, y, _ = dataset
+    _, X_test, _, y_test = train_test_split(X, y, test_size=0.20, stratify=y, random_state=42)
+    pred = predict(X_test, *norm).argmax(axis=1)
+    assert len(y_test) == 201
+    assert int((pred == y_test).sum()) == 198  # 98.5 % in the README
+
+
+def test_firmware_array_is_the_published_model():
+    tflite = (DATA / "gesture_model_float32.tflite").read_bytes()
+    header = (FW / "gesture_model.h").read_text(encoding="utf-8")
+    body = header[header.index("{") + 1 : header.rindex("}")]
+    arr = bytes(int(h, 16) for h in re.findall(r"0x([0-9a-fA-F]{2})", body))
+    assert arr == tflite
+
+
+def test_firmware_constants_match_training(dataset, norm):
+    src = (FW / "esp32s3_inference.ino").read_text(encoding="utf-8")
+
+    def floats(name):
+        m = re.search(name + r"\[[^\]]*\]\s*=\s*\{([^}]*)\}", src)
+        return np.array([float(v.strip().rstrip("f")) for v in m.group(1).split(",") if v.strip()])
+
+    mean, std = norm
+    np.testing.assert_allclose(floats("NORM_MEAN"), mean, rtol=0, atol=5e-6)
+    np.testing.assert_allclose(floats("NORM_STD"), std, rtol=0, atol=5e-6)
+
+    names = re.search(r"GESTURE_NAMES\[[^\]]*\]\s*=\s*\{([^}]*)\}", src).group(1)
+    names = [n.strip().strip('"').lower() for n in names.split(",") if n.strip()]
+    assert names == list(dataset[2].classes_)

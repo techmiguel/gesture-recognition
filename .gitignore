@@ -25,10 +25,6 @@ server_python_capture_data/*.txt
 *.swo
 *~
 
-# ── Herramientas de terceros ─────────────────────────────────────────────────
-.qwen/
-.claude/
-
 # ── Sistema operativo ────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db

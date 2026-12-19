@@ -11,8 +11,16 @@
 #
 # Dependencies:
 #   pip install tensorflow scikit-learn numpy pandas matplotlib
+#
+# Usage:
+#   python train.py                          # random split, reproduces the published model
+#   python train.py --split block --seed 1   # time-block split, evaluation only:
+#                                            # appends to results/block_split_runs.jsonl
+#                                            # and leaves the published artifacts untouched
 # =============================================================================
 
+import argparse
+import json
 import os
 import numpy as np
 import pandas as pd
@@ -22,6 +30,14 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from sklearn.metrics import confusion_matrix, classification_report
 import itertools
+from splits import block_split
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--split", choices=["random", "block"], default="random")
+parser.add_argument("--seed", type=int, default=None, help="seeds weight init and shuffling")
+args = parser.parse_args()
+if args.seed is not None:
+    tf.keras.utils.set_random_seed(args.seed)
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 WINDOW_SIZE  = 100
@@ -79,9 +95,14 @@ le.fit(LABELS)
 y  = le.transform(y_raw)
 print(f"  Encoded classes: {dict(zip(le.classes_, le.transform(le.classes_)))}")
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=TEST_SIZE, stratify=y, random_state=42
-)
+if args.split == "random":
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=TEST_SIZE, stratify=y, random_state=42
+    )
+else:
+    i_train, i_val, i_test = block_split(X, y, TEST_SIZE, VAL_SIZE)
+    X_train, X_val, X_test = X[i_train], X[i_val], X[i_test]
+    y_train, y_val, y_test = y[i_train], y[i_val], y[i_test]
 
 mean = X_train.mean(axis=(0, 1), keepdims=True)
 std  = X_train.std(axis=(0, 1), keepdims=True)
@@ -89,8 +110,9 @@ std  = X_train.std(axis=(0, 1), keepdims=True)
 X_train_norm = (X_train - mean) / (std + 1e-8)
 X_test_norm  = (X_test  - mean) / (std + 1e-8)
 
-np.savez("norm_params.npz", mean=mean, std=std)
-print(f"\n  Normalization parameters saved to norm_params.npz")
+if args.split == "random":
+    np.savez("norm_params.npz", mean=mean, std=std)
+    print(f"\n  Normalization parameters saved to norm_params.npz")
 print(f"  mean (per axis): {mean.flatten().tolist()}")
 print(f"  std  (per axis): {std.flatten().tolist()}")
 print(f"\n  Train: {X_train_norm.shape} | Test: {X_test_norm.shape}")
@@ -139,11 +161,13 @@ callbacks = [
     ),
 ]
 
+val = ({"validation_split": VAL_SIZE} if args.split == "random"
+       else {"validation_data": ((X_val - mean) / (std + 1e-8), y_val)})
 history = model.fit(
     X_train_norm, y_train,
     epochs=EPOCHS,
     batch_size=BATCH_SIZE,
-    validation_split=VAL_SIZE,
+    **val,
     callbacks=callbacks,
     verbose=1,
 )
@@ -184,6 +208,15 @@ for i, j in itertools.product(range(cm.shape[0]), range(cm.shape[1])):
                  color="white" if cm[i, j] > cm.max() / 2 else "black")
 
 plt.tight_layout()
+if args.split == "block":
+    os.makedirs("results", exist_ok=True)
+    with open("results/block_split_runs.jsonl", "a") as f:
+        f.write(json.dumps({"seed": args.seed, "train": len(y_train), "val": len(y_val),
+                            "test": len(y_test), "correct": int((y_pred == y_test).sum()),
+                            "accuracy": float(acc), "classes": list(le.classes_),
+                            "confusion": cm.tolist()}) + "\n")
+    print("\n  Run appended to results/block_split_runs.jsonl (published artifacts untouched)")
+    raise SystemExit
 plt.savefig("training_results.png", dpi=150)
 print("\n  Plots saved to training_results.png")
 

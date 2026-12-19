@@ -1,3 +1,4 @@
+[![CI](https://github.com/techmiguel/gesture-recognition/actions/workflows/ci.yml/badge.svg)](https://github.com/techmiguel/gesture-recognition/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-ESP32--S3-blue)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![Framework](https://img.shields.io/badge/Framework-TFLite--Micro-green)](https://github.com/tensorflow/tflite-micro)
 [![Language](https://img.shields.io/badge/Language-C%2B%2B%20%7C%20Python-orange)](.)
@@ -78,7 +79,7 @@ Split: `TEST_SIZE = 0.20`, `VAL_SIZE = 0.15` (of the training portion), stratifi
 
 ### Data format
 
-Each CSV row is a flattened sliding window: 100 timesteps × 6 axes = **600 float columns**, named `ax_0 … ax_99, ay_0 … ay_99, …, gz_0 … gz_99`. Values are in physical units — accelerometer in **g** (`ACC_SCALE = 1/16384`), gyroscope in **°/s** (`GYR_SCALE = 1/131`).
+Each CSV row is a flattened sliding window: 100 timesteps × 6 axes = **600 float columns**, timestep-major: `ax_0, ay_0, az_0, gx_0, gy_0, gz_0, ax_1, …, gz_99`. That is the order `reshape(-1, 100, 6)` in `train.py` and `window_buf[t][axis]` in the firmware expect. Values are in physical units — accelerometer in **g** (`ACC_SCALE = 1/16384`), gyroscope in **°/s** (`GYR_SCALE = 1/131`).
 
 ### Collection procedure (`capture_server.py` + `esp32s3_capture.ino`)
 
@@ -239,6 +240,19 @@ Actual abajo     39       1        0          0       0
 ```
 
 All 3 misclassifications occur between `abajo` and `arriba` only. `derecha`, `izquierda`, and `reposo` achieve perfect separation. Training converged in approximately 28 epochs before `EarlyStopping` triggered. Accuracy and validation curves are in `server_python_capture_data/training_results.png`.
+
+### Host tests
+
+`tests/test_model.py` runs on a PC, without the board, and in CI on every push:
+
+- the published `gesture_model_float32.tflite` reproduces the holdout result above (198 of 201, same split as `train.py`);
+- the C array in `esp32s3_inference/gesture_model.h` is byte-for-byte that model;
+- `NORM_MEAN`, `NORM_STD` and `GESTURE_NAMES` in the inference firmware match `norm_params.npz` and the label encoder.
+
+```bash
+pip install -r tests/requirements.txt
+pytest -v tests
+```
 
 ---
 

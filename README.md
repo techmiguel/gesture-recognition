@@ -200,7 +200,7 @@ This path is only valid when `input->type == kTfLiteFloat32`. Keeping the model 
 ```cpp
 tensor_arena = (uint8_t*)ps_malloc(TENSOR_ARENA_SIZE);
 if (!tensor_arena) {
-    Serial.println("ERROR: ps_malloc falló");
+    Serial.println("ERROR: ps_malloc failed");
     while (true) { delay(1000); }
 }
 ```
@@ -286,6 +286,23 @@ pip install -r requirements.txt
 | Board | ESP32S3 Dev Module |
 | PSRAM | OPI PSRAM |
 
+**Or PlatformIO** (pinned platform and libraries, the same build CI runs): each sketch folder has its own `platformio.ini`, so no library has to be installed by hand.
+
+```bash
+pip install platformio
+cd esp32s3_inference          # or firmware_esp32s3/firmware/esp32s3_capture
+pio run -t upload
+pio device monitor            # 115200 baud
+```
+
+| | Pinned in `platformio.ini` |
+|---|---|
+| Platform | `espressif32@6.9.0` (Arduino-ESP32 2.0.17), board `esp32-s3-devkitc-1`, OPI PSRAM (`qio_opi`) |
+| Inference | `electroniccats/MPU6050@1.3.0`, `tanakamasayuki/TensorFlowLite_ESP32@1.0.0` |
+| Capture | `electroniccats/MPU6050@1.3.0`, `links2004/WebSockets@2.6.1` |
+
+The CI `firmware` job builds both sketches with `pio run` on every push. The `.ino` files are unchanged, so Arduino IDE keeps working.
+
 **Wiring:**
 
 | MPU6050 | ESP32-S3 |
@@ -317,7 +334,7 @@ python capture_server.py
 
 **3. Flash and connect the ESP32-S3:**
 
-Open `firmware_esp32s3/firmware/esp32s3_capture/esp32s3_capture.ino` in Arduino IDE and flash. Monitor Serial at 115200 baud — a `[WS] Conectado` message confirms the WebSocket link.
+Open `firmware_esp32s3/firmware/esp32s3_capture/esp32s3_capture.ino` in Arduino IDE and flash (or `pio run -t upload` in that folder). Monitor Serial at 115200 baud — a `[WS] Connected` message confirms the WebSocket link.
 
 **4. Label gestures:**
 
@@ -361,15 +378,15 @@ Copy `gesture_model.h` to `esp32s3_inference/` and update `NORM_MEAN[6]` and `NO
 
 **1. Flash the inference firmware:**
 
-Open `esp32s3_inference/esp32s3_inference.ino` in Arduino IDE and flash. Successful boot prints:
+Open `esp32s3_inference/esp32s3_inference.ino` in Arduino IDE and flash (or `pio run -t upload` in `esp32s3_inference/`). Successful boot prints:
 
 ```
 === BOOT ===
 MPU6050 OK
-Modelo cargado OK
+Model loaded OK
 ```
 
-If `ps_malloc` fails, Serial will print `ERROR: ps_malloc falló` — verify that PSRAM is set to `OPI PSRAM` in board settings.
+If `ps_malloc` fails, Serial will print `ERROR: ps_malloc failed` — verify that PSRAM is set to `OPI PSRAM` in board settings.
 
 **2. Read predictions on the PC:**
 
@@ -387,7 +404,7 @@ python inference_server.py --port /dev/ttyUSB0 # Linux/macOS
 The firmware outputs only predictions with confidence ≥ 0.90:
 
 ```
-Gesto: Arriba | Confianza: 0.9821
+Gesture: Arriba | Confidence: 0.9821
 ```
 
 `inference_server.py` displays a per-class confidence bar with running counts and saves a timestamped log to `inference_log_YYYYMMDD_HHMMSS.csv`.
@@ -399,7 +416,7 @@ Gesto: Arriba | Confianza: 0.9821
 - [ ] Measure and document on-device inference latency (currently untracked in firmware)
 - [ ] Evaluate int8 quantization with explicit `input->data.int8[]` handling to reduce model flash footprint from 437 KB to ~110 KB
 - [ ] Extend dataset to 8+ gesture classes
-- [ ] Port firmware to PlatformIO for reproducible dependency pinning
+- [x] Port firmware to PlatformIO for reproducible dependency pinning (built in CI)
 - [ ] Replace USB Serial output with BLE notifications for untethered operation
 
 ---

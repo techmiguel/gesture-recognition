@@ -93,3 +93,18 @@ def test_firmware_constants_match_training(dataset, norm):
     names = re.search(r"GESTURE_NAMES\[[^\]]*\]\s*=\s*\{([^}]*)\}", src).group(1)
     names = [n.strip().strip('"').lower() for n in names.split(",") if n.strip()]
     assert names == list(dataset[2].classes_)
+
+
+def test_block_split_shares_no_samples(dataset):
+    import sys
+    sys.path.insert(0, str(DATA))
+    from splits import block_split
+
+    X, y, _ = dataset
+    train, val, test = block_split(X, y)
+    assert len(set(train) | set(val) | set(test)) == len(train) + len(val) + len(test)
+    for a, b in ((train, test), (val, test), (train, val)):
+        rows_a = {r.tobytes() for r in X[a].reshape(-1, AXES)}
+        assert not any(r.tobytes() in rows_a for r in X[b].reshape(-1, AXES))
+    for c in np.unique(y):  # test block is the latest capture of each class
+        assert test[y[test] == c].min() > max(train[y[train] == c].max(), val[y[val] == c].max())

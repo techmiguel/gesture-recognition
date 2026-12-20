@@ -6,7 +6,7 @@
 
 # Gesture Recognition — ESP32-S3 + MPU6050 + TFLite Micro
 
-5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.5% test accuracy on 201 held-out samples** (offline holdout, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap.
+5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.0% ± 0.4% test accuracy on a time-block holdout with no shared samples** (98.5% on the original random split; offline, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap.
 
 The pipeline is fully self-contained: a dedicated capture firmware streams 100 Hz IMU data over WebSocket to a Python labeling server; `train.py` trains, evaluates, and exports the model as a C byte array; the inference firmware embeds that array, applies hardcoded Z-score normalization, and writes float32 values directly into `input->data.f[]` — a design constraint that drives the deliberate choice of float32 over int8 quantization.
 
@@ -87,7 +87,7 @@ Each CSV row is a flattened sliding window: 100 timesteps × 6 axes = **600 floa
 
 `capture_server.py` maintains a circular `deque(maxlen=100)` buffer. When the operator performs a gesture and presses an arrow key or spacebar, it flushes the current 100-sample window to the matching CSV (`data_<label>.csv`) and drops the oldest 50 samples (`popleft()` × 50). Two saved windows therefore share samples only when the keys are pressed less than 1 s apart.
 
-**Overlap in the published dataset, and what it does to the test score.** Comparing each saved window with the previous one in the same CSV: 195 of the 200 `reposo` windows share samples with their neighbour (the space bar was pressed in quick succession), against 1, 2, 0 and 7 for `abajo`, `arriba`, `derecha` and `izquierda`. Because `train.py` splits windows at random, overlapping `reposo` windows land on both sides of the split, so that class's 100 % is optimistic. The directional classes are almost free of overlap, and all three test errors are between them (up/down), so the 98.5 % is not inflated by this in any material way. A split by capture session would remove the doubt.
+**Overlap in the published dataset, and what it does to the test score.** Comparing each saved window with the previous one in the same CSV: 195 of the 200 `reposo` windows share samples with their neighbour (the space bar was pressed in quick succession), against 1, 2, 0 and 7 for `abajo`, `arriba`, `derecha` and `izquierda`. Because `train.py` splits windows at random, overlapping `reposo` windows land on both sides of the split, so that class's 100 % is optimistic. The directional classes are almost free of overlap, and all three test errors are between them (up/down), so the 98.5 % is not inflated by this in any material way. The time-block split in [Results](#results) removes the doubt: 98.0 % ± 0.4 %.
 
 ---
 
@@ -213,7 +213,14 @@ A `nullptr` return (PSRAM not enabled or not present) causes an immediate halt w
 
 ### Test accuracy
 
-**98.5%** — 198 correct out of 201 test samples (20% stratified holdout, `random_state=42`).
+| Split | Test windows | Accuracy |
+|---|---|---|
+| **Time blocks, no shared samples** (`--split block`, 5 seeds) | 198 | **98.0% ± 0.4%** (97.5–98.5%) |
+| Random stratified, `random_state=42` (published model) | 201 | 98.5% (198/201) |
+
+The time-block figure is the one to quote. The random split puts windows that share IMU samples on both sides of the split (see [Dataset](#dataset)); the block split takes the last 20% of each class's captures as test and drops every window that shares a sample with training or validation. Details, per-seed results and the summed confusion matrix: [`server_python_capture_data/results/block_split.md`](server_python_capture_data/results/block_split.md). Errors stay between `abajo` and `arriba` in both splits.
+
+The per-class metrics and confusion matrix below are for the published model on the random split.
 
 All data was captured with the MPU6050 in one fixed orientation. The model has not been tested with the sensor mounted any other way, and it is not expected to generalise to another mount without data that covers rotation.
 
@@ -247,7 +254,8 @@ All 3 misclassifications occur between `abajo` and `arriba` only. `derecha`, `iz
 
 - the published `gesture_model_float32.tflite` reproduces the holdout result above (198 of 201, same split as `train.py`);
 - the C array in `esp32s3_inference/gesture_model.h` is byte-for-byte that model;
-- `NORM_MEAN`, `NORM_STD` and `GESTURE_NAMES` in the inference firmware match `norm_params.npz` and the label encoder.
+- `NORM_MEAN`, `NORM_STD` and `GESTURE_NAMES` in the inference firmware match `norm_params.npz` and the label encoder;
+- the time-block split shares no IMU sample between training, validation and test.
 
 ```bash
 pip install -r tests/requirements.txt
@@ -334,6 +342,8 @@ Each keypress saves one 1-second window (100 samples); leave at least 1 s betwee
 cd server_python_capture_data
 python train.py
 ```
+
+`python train.py --split block --seed 1` evaluates on the time-block split instead: it appends the result to `results/block_split_runs.jsonl` and leaves the published model files untouched.
 
 When training completes, the script prints the normalization parameters:
 

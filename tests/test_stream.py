@@ -126,3 +126,8 @@ def test_report_covers_both_streams_and_models(simulation, capsys):
         assert row in text
     with capsys.disabled():
         print("\n" + text)
+    # The committed report, which the README and the model card quote, is this run
+    committed = (DATA / "results" / "streaming_sim.md").read_text()
+    assert text.strip() == committed.strip(), (
+        "results/streaming_sim.md is out of date: python tools/stream_sim.py "
+        "--out server_python_capture_data/results/streaming_sim.md")

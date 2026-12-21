@@ -5,7 +5,7 @@ in --dist, writes SHA256SUMS, and writes --notes-out: the hand-written notes
 (--notes, without its HTML comments) followed by a generated "Files" section with sizes, SHA-256 and the
 esptool commands, taken from the <name>.json files package_firmware.py wrote.
 
-Prints a warning line for every "Not yet measured" left in the notes, so a
+Prints a warning line for every "TBD (GR-...)" or "Not yet measured" left in the notes, so a
 draft with empty result cells is easy to spot in the job log and summary.
 
     python .github/release/assemble_release.py --dist dist \
@@ -21,7 +21,7 @@ from pathlib import Path
 
 DATA_DIR = Path("server_python_capture_data")
 MODEL_FILES = ("gesture_model_float32.tflite", "gesture_model_int8.tflite", "norm_params.npz")
-PLACEHOLDER = "not yet measured"
+PLACEHOLDER = re.compile(r"not yet measured|\bTBD\b", re.I)
 
 
 def sha256(path: Path) -> str:
@@ -65,7 +65,7 @@ def main() -> None:
     notes = re.sub(r"<!--.*?-->\s*", "", args.notes.read_text(), flags=re.S)
     args.notes_out.write_text(notes.rstrip("\n") + "\n" + "\n".join(lines))
 
-    left = [line.strip() for line in notes.splitlines() if PLACEHOLDER in line.lower()]
+    left = [line.strip() for line in notes.splitlines() if PLACEHOLDER.search(line)]
     for line in left:
         print(f"::warning title=Release notes not final::{line}")
     print(f"{len(release_files)} release files, {len(left)} placeholder line(s) left in the notes")

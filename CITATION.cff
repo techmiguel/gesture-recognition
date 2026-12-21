@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this code, dataset or these measurements, please cite them as below."
+type: software
+title: "Gesture recognition on an ESP32-S3 with TFLite Micro"
+abstract: >-
+  A five-class hand-gesture classifier (down, up, right, left, rest) for an
+  ESP32-S3 with an MPU6050: capture firmware, a 1001-window IMU dataset,
+  Conv1D training, int8 quantization, TFLite Micro inference firmware with a
+  sliding window, host tests that check every published figure against its
+  result file, and a custom board design.
+authors:
+  - given-names: "Miguel Ángel"
+    family-names: "González Muñoz"
+repository-code: "https://github.com/techmiguel/gesture-recognition"
+license: MIT
+keywords:
+  - tinyml
+  - esp32-s3
+  - tflite-micro
+  - gesture-recognition
+  - imu
+  - mpu6050
+  - embedded-machine-learning
+  - int8-quantization

@@ -4,7 +4,7 @@ Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## Steps
 
-1. Fill in `docs/release-notes/vX.Y.Z.md`: every "Not yet measured" cell, from the bench logs and the test sessions. The workflow warns about each one left but does not stop.
+1. Fill in `docs/release-notes/vX.Y.Z.md`: every `TBD (<test ID>)` cell, from the bench logs and the test sessions ([BENCH_DAY.md](BENCH_DAY.md)). `pytest tests/test_claims.py` fails while a `TBD` is left for a test whose results are committed; the workflow also warns about each one left but does not stop.
 2. Merge everything into `main`. The tag must point to a commit in `main`, or the release job stops.
 3. Optional: run the **Release** workflow by hand (Actions → Release → Run workflow) and read the `release-preview` artifact and the job summary: the files, the assembled notes and the warnings.
 4. Tag and push:

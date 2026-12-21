@@ -1,0 +1,39 @@
+# Project requirements for the gesture-recognition board (GR-H1). Inherits kicad-verify's base
+# requirements (`kicadverify requirements`).
+params:
+  fab:
+    profile: jlcpcb-1-2-layer-standard
+    dir: fabrication
+  net_voltages: {"VBUS": 5.25, "~.*VSYS": 5.0, "~.*VBAT": 4.2, "+3V3": 3.3}
+  net_currents: {"VBUS": 0.5, "~.*VSYS": 0.6, "~.*VBAT": 0.6, "+3V3": 0.6, "GND": 0.6}
+requirements:
+  - id: PRJ-I2C-001
+    text: "IMU I2C on GPIO8 (SDA) and GPIO9 (SCL), the pins the devkit firmware uses"
+    source: {kind: design_intent, ref: "Capture firmware: PIN_SDA = 8, PIN_SCL = 9",
+             file: ../firmware_esp32s3/firmware/esp32s3_capture/esp32s3_capture.ino}
+    check: {type: pin_net, ref: U4, pin: 12, net: "~.*I2C_SDA"}
+  - id: PRJ-I2C-002
+    text: "IMU SCL on GPIO9 (module pin 17)"
+    source: {kind: design_intent, ref: "Capture firmware: PIN_SCL = 9; ESP32-S3-WROOM-1 datasheet Table 3-1, pin 17 IO9",
+             file: ../firmware_esp32s3/firmware/esp32s3_capture/esp32s3_capture.ino}
+    check: {type: pin_net, ref: U4, pin: 17, net: "~.*I2C_SCL"}
+  - id: PRJ-USB-001
+    text: "USB D- on IO19 (module pin 13), native USB of the ESP32-S3"
+    source: {kind: datasheet, ref: "ESP32-S3-WROOM-1 datasheet Table 3-1: pin 13 IO19 (USB_D-), pin 14 IO20 (USB_D+)"}
+    check: {type: pin_net, ref: U4, pin: 13, net: "~.*USB_DN"}
+  - id: PRJ-USB-002
+    text: "USB D+ on IO20 (module pin 14)"
+    source: {kind: datasheet, ref: "ESP32-S3-WROOM-1 datasheet Table 3-1: pin 14 IO20 (USB_D+)"}
+    check: {type: pin_net, ref: U4, pin: 14, net: "~.*USB_DP"}
+  - id: PRJ-IMU-001
+    text: "MPU-6050 AD0 tied to GND: I2C address 0x68, the one the firmware library uses by default"
+    source: {kind: datasheet, ref: "MPU-6000/6050 Product Specification rev 3.4, pin 9 AD0 = I2C slave address LSB"}
+    check: {type: pin_net, ref: U5, pin: 9, net: "GND"}
+  - id: PRJ-LAYERS-001
+    text: "Two-layer board (cost target)"
+    source: {kind: customer, ref: "Roadmap GR-H1: 2 layers, JLCPCB standard"}
+    check: {type: layer_count, equals: 2}
+disable:
+  - {id: ISO-SEP-001, reason: "No hazardous voltage: 5 V USB and a 1S LiPo only", by: "techmiguel", date: "2026-12-21"}
+  - {id: PCB-KEEPOUT-001, reason: "No mounting holes on this revision (see PCB-HOLE-001), so there is no washer area to keep clear", by: "techmiguel", date: "2026-12-21"}
+  - {id: PCB-HOLE-001, reason: "No mounting holes yet: the wristband/handheld enclosure is not designed; the board is held by the case", by: "techmiguel", date: "2026-12-21"}

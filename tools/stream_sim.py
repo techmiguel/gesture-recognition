@@ -31,6 +31,7 @@ person: that is GR-T1.
 
     python tools/stream_sim.py                      # Markdown report on stdout
     python tools/stream_sim.py --out server_python_capture_data/results/streaming_sim.md
+    python tools/stream_sim.py --hop 20             # as the firmware built with -DGR_HOP=20
 
 Needs g++ (or $CXX) and the packages in tests/requirements.txt.
 """
@@ -135,12 +136,14 @@ def make_trial(rng, window, chunks, mode, bias):
 
 # ── Firmware logic on the host ───────────────────────────────────────────────
 
-def build_harness(out_dir):
+def build_harness(out_dir, hop=None):
+    """Compile the harness; `hop` overrides GR_HOP as a -D flag would in the firmware."""
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
     if not cxx:
         raise RuntimeError("no C++ compiler (g++ or $CXX) to build the stream harness")
-    exe = Path(out_dir) / "stream_harness"
-    subprocess.run([cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{FW}",
+    exe = Path(out_dir) / f"stream_harness{'' if hop is None else f'_hop{hop}'}"
+    flags = [] if hop is None else [f"-DGR_HOP={int(hop)}"]
+    subprocess.run([cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{FW}", *flags,
                     str(HARNESS_SRC), "-o", str(exe)], check=True)
     return exe
 
@@ -307,7 +310,8 @@ def report(results, hop):
     return "\n".join(out)
 
 
-def run(predictors, exe, seed=0, modes=MODES):
+def run(predictors, exe, seed=0, modes=MODES, hop=None):
+    """`hop` must match the GR_HOP the harness was built with (default: the header's)."""
     X, y = load_dataset()
     X_test, y_test = holdout(X, y)
     X_rest = X[y == REST]
@@ -315,7 +319,7 @@ def run(predictors, exe, seed=0, modes=MODES):
     results = {}
     for mode in modes:
         for predict in predictors:
-            trials = simulate(predict, exe, X_test, y_test, chunks, bias, mode, seed)
+            trials = simulate(predict, exe, X_test, y_test, chunks, bias, mode, seed, hop)
             results[(mode, predict.name)] = metrics(trials)
     return results
 
@@ -324,12 +328,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=Path, help="write the Markdown report here")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--hop", type=int, help="samples between windows (default: GR_HOP in gesture_stream.h)")
     args = ap.parse_args(argv)
+    hop = args.hop or hop_from_header()
     with tempfile.TemporaryDirectory() as tmp:
-        exe = build_harness(tmp)
+        exe = build_harness(tmp, args.hop)
         models = [TFLiteModel(DATA / "gesture_model_float32.tflite"),
                   TFLiteModel(DATA / "gesture_model_int8.tflite")]
-        text = report(run(models, exe, args.seed), hop_from_header())
+        text = report(run(models, exe, args.seed, hop=hop), hop)
     print(text)
     if args.out:
         args.out.write_text(text, encoding="utf-8")

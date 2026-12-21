@@ -12,11 +12,14 @@ Each trial has three phases (seconds, configurable):
 
     prep  1.0  the next gesture is announced, hold still
     act   2.0  "NOW": do the gesture once
-    still 1.2  hold still while the last window that contains the gesture is classified
+    still 1.2  hold still while the windows that contain the gesture are classified
 
 Gesture onsets are therefore 4.2 s apart (the protocol asks for at least 2 s).
 Every [T] line that arrives during the act or still phase of a trial belongs to
-that trial; how the trial's prediction is decided from them is in decide().
+that trial. The current firmware also decides on the board, once per gesture,
+and prints a [G] line about 1 s after the gesture ends; a [G] line belongs to
+the trial running when it arrives or, if it arrives in the announcement of the
+next trial, to the one before. How the trial's prediction is decided is in decide().
 
 Output: one JSON Lines file per session (the raw data: session header, every
 serial line, trial start and end events), by default in
@@ -76,12 +79,29 @@ def parse_t_line(line):
     return f["class"].lower(), float(f["score"])
 
 
-def decide(inferences, threshold=THRESHOLD):
-    """Prediction for one trial from its (class, score) inferences.
+def parse_g_line(line):
+    """(class, score) from a firmware [G] line (one decision per gesture), else None."""
+    line = line.strip()
+    if not line.startswith("[G]"):
+        return None
+    f = fields(line)
+    if "class" not in f or "score" not in f:
+        return None
+    return f["class"].lower(), float(f["score"])
 
-    The firmware classifies back-to-back 1 s windows that are not aligned with
-    the gesture, so one gesture usually spans two windows and the rest of the
-    trial is classified as rest. The rule:
+
+def decide(inferences, threshold=THRESHOLD, decisions=None):
+    """Prediction for one trial.
+
+    With `decisions` (the trial's [G] lines, from a firmware that decides on the
+    board with a sliding window): the first decision is the prediction; with no
+    decision the board reported no gesture, so the prediction is rest, unless no
+    inference arrived at all (no decision). Returns (prediction, its score or
+    None, number of distinct gestures decided).
+
+    Without `decisions` (sessions recorded with the old firmware, which
+    classified back-to-back 1 s windows not aligned with the gesture, so one
+    gesture usually spanned two windows), from the (class, score) inferences:
       - inferences below the threshold are ignored (the firmware prints no
         "Gesture:" line for them);
       - if any confident inference is a gesture (not rest), the prediction is
@@ -91,6 +111,13 @@ def decide(inferences, threshold=THRESHOLD):
     Returns (prediction, score of that prediction or best score seen, number of
     distinct confident gesture classes).
     """
+    if decisions is not None:
+        distinct = len({c for c, _ in decisions if c != REST})
+        if decisions:
+            return decisions[0][0], decisions[0][1], distinct
+        if inferences:
+            return REST, None, 0
+        return None, None, 0
     confident = [(c, s) for c, s in inferences if s >= threshold]
     gestures = [(c, s) for c, s in confident if c != REST]
     distinct = len({c for c, _ in gestures})
@@ -106,7 +133,7 @@ def decide(inferences, threshold=THRESHOLD):
 def read_session(path):
     """Parse a session JSONL file into its header, trials and boot/reset info."""
     header, trials, boots, end = None, {}, [], None
-    serial = []
+    serial, pauses = [], []
     for raw in Path(path).read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -124,20 +151,30 @@ def read_session(path):
                                    "t_start": ev["t"], "t_end": None}
         elif kind == "trial_end":
             trials[ev["trial"]]["t_end"] = ev["t"]
+        elif kind == "pause":
+            pauses.append(ev["t"])
         elif kind == "end":
             end = ev
     if header is None:
         raise ValueError(f"{path}: no session header; is this a protocol.py file?")
 
     ordered = sorted(trials.values(), key=lambda t: t["trial"])
+    starts = sorted(t["t_start"] for t in ordered)
     for tr in ordered:
         t_end = tr["t_end"] if tr["t_end"] is not None else float("inf")
         tr["inferences"] = [p for t, line in serial
                             if tr["t_start"] <= t < t_end and (p := parse_t_line(line))]
+        # a decision may come after trial_end: it belongs here until the next
+        # trial starts or the session pauses (the person holds still meanwhile)
+        until = min([t for t in starts + pauses if t > tr["t_start"]], default=float("inf"))
+        tr["decisions"] = [p for t, line in serial
+                           if tr["t_start"] <= t < until and (p := parse_g_line(line))]
         tr["complete"] = tr["t_end"] is not None
     first_trial = ordered[0]["t_start"] if ordered else float("inf")
     model = boots[-1][1].get("model", "unknown") if boots else "unknown"
     return {
+        # firmware with the sliding window prints hop= at boot and decides on the board
+        "decides_on_board": bool(boots) and "hop" in boots[-1][1],
         "path": str(path),
         "header": header,
         "person": header["person"],
@@ -268,10 +305,16 @@ class Session:
         return done
 
 
+def trial_prediction(session, trial, threshold=THRESHOLD):
+    """decide() for one trial of a session read with read_session()."""
+    decisions = trial["decisions"] if session.get("decides_on_board") else None
+    return decide(trial["inferences"], threshold, decisions)
+
+
 def summary_line(session, threshold=THRESHOLD):
     """One line for the console at the end of a session."""
     scored = [t for t in session["trials"] if not t["practice"] and t["complete"]]
-    preds = [decide(t["inferences"], threshold)[0] for t in scored]
+    preds = [trial_prediction(session, t, threshold)[0] for t in scored]
     correct = sum(p == t["label"] for p, t in zip(preds, scored))
     none = sum(p is None for p in preds)
     n = len(scored) or 1

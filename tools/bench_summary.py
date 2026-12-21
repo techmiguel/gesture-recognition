@@ -3,7 +3,8 @@
 Reads the [BOOT], [T] and [BENCH] lines that esp32s3_inference.ino prints and
 writes one Markdown row per log: inference count, median and maximum of the
 preprocessing and Invoke() times, tensor arena used, the lowest free internal
-heap seen, free PSRAM and the effective sample rate.
+heap seen, free PSRAM, the effective sample rate and, with the sliding-window
+firmware, the IMU samples lost because inference fell behind (dropped=).
 
     python tools/bench_summary.py bench_float32.log bench_int8.log
     python tools/bench_summary.py bench_*.log --out server_python_capture_data/results/on_device_bench.md
@@ -54,13 +55,16 @@ def summarize(path):
         "psram_free_kb": min(int(m["psram_free"]) for m in mem) / 1024,
         "stack_free_b": min(int(m["stack_free"]) for m in mem),
         "sample_hz": 99 / (statistics.median(windows) / 1e6),
+        # cumulative counter in [BENCH]; absent in logs of the old firmware
+        "dropped": max((int(m["dropped"]) for m in bench if "dropped" in m), default=None),
     }
 
 
 HEADER = (
     "| Model | Size | Inferences | Invoke median / max | Preprocess median / max "
-    "| Arena used (of allocated) | Min free internal heap | Free PSRAM | Loop stack free | Sample rate | Log |\n"
-    "|---|---|---|---|---|---|---|---|---|---|---|"
+    "| Arena used (of allocated) | Min free internal heap | Free PSRAM | Loop stack free | Sample rate "
+    "| Samples dropped | Log |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|"
 )
 
 
@@ -70,7 +74,8 @@ def row(s):
             f"| {s['pre_med_ms']:.2f} / {s['pre_max_ms']:.2f} ms "
             f"| {s['arena_kb']:.1f} KB ({s['arena_size_kb']:.0f} KB) "
             f"| {s['heap_int_min_kb']:.1f} KB | {s['psram_free_kb']:.0f} KB "
-            f"| {s['stack_free_b']} B | {s['sample_hz']:.1f} Hz | `{s['log']}` |")
+            f"| {s['stack_free_b']} B | {s['sample_hz']:.1f} Hz "
+            f"| {'–' if s['dropped'] is None else s['dropped']} | `{s['log']}` |")
 
 
 def main(argv=None):

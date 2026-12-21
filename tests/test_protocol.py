@@ -1,8 +1,10 @@
 """tools/protocol.py and tools/on_device_eval.py, the software of the on-device test (GR-T1).
 
 A fake board stands in for the ESP32-S3: it prints [BOOT] and one [T] line per
-1 s window in the firmware's format, and "sees" a gesture when the session
-announces it. Everything here is synthetic; none of it is a measurement.
+1 s window in the old firmware's format, and "sees" a gesture when the session
+announces it. A second fake prints what the current firmware prints: a [T] line
+every 100 ms and one [G] decision per gesture. Everything here is synthetic;
+none of it is a measurement.
 """
 import csv
 import json
@@ -14,8 +16,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import on_device_eval  # noqa: E402
-from protocol import (LABELS, Session, decide, make_schedule, parse_t_line,  # noqa: E402
-                      read_session)
+from protocol import (LABELS, Session, decide, make_schedule, parse_g_line,  # noqa: E402
+                      parse_t_line, read_session, summary_line)
 
 TIMING = {"prep": 1.0, "act": 2.0, "still": 1.2}
 
@@ -73,6 +75,41 @@ class FakeBoard:
 
     def reset_input_buffer(self):
         self.resets += 1
+
+
+class FakeSlidingBoard(FakeBoard):
+    """The current firmware: [BOOT] with hop=, a [T] line every 100 ms (rest; the
+    window-level classes do not matter for the scoring) and one [G] decision per
+    gesture `delay[label]` s after NOW (default 2.2 s), as `confuse.get(label, label)`.
+    Labels in `missed` get no decision; rest never does."""
+
+    def __init__(self, confuse=None, missed=(), delay=None):
+        super().__init__(confuse=confuse, first_window=1.5)
+        self.queue[1] = (self.queue[1][0], self.queue[1][1] + " hop=10 vote_threshold=0.90 "
+                         "end_quiet=4 max_event=30")
+        self.missed, self.delay = set(missed), delay or {}
+
+    def say(self, msg):
+        if "NOW" in msg:
+            label = msg.split()[2].lower()
+            if label != "reposo" and label not in self.missed:
+                shown = self.confuse.get(label, label).capitalize()
+                t = self.t + self.delay.get(label, 2.2)
+                self.queue.append((t, f"[G] n=1 class={shown} score=0.9700 votes=5 windows=12"))
+                self.queue.sort(key=lambda q: q[0])
+
+    def readline(self):
+        self.t += 0.05
+        while self.next_window <= self.t:
+            self.n += 1
+            self.queue.append((self.next_window + 0.01,
+                               f"[T] n={self.n} pre_us=900 invoke_us=12000 window_us=990000 "
+                               f"class=Reposo score=0.9950"))
+            self.queue.sort(key=lambda q: q[0])
+            self.next_window += 0.1
+        if self.queue and self.queue[0][0] <= self.t:
+            return (self.queue.pop(0)[1] + "\r\n").encode()
+        return b""
 
 
 def run_session(tmp_path, person="P1", seed=7, reps=2, practice=3, board=None, **kw):
@@ -166,6 +203,48 @@ def test_eval_report(tmp_path):
     assert "| derecha | 0 | 0 | 2 | 0 | 0 | 2 | 50.0% |" in text
     assert "[`P2.jsonl`](P2.jsonl)" in text
     assert "Accuracy 80.0%" in text and out.read_text(encoding="utf-8") == text
+
+
+def test_parse_g_line():
+    assert parse_g_line("[G] n=40 class=Izquierda score=0.9731 votes=6 windows=13") == ("izquierda", 0.9731)
+    assert parse_g_line("[T] n=1 class=Arriba score=0.99") is None
+    assert parse_g_line("Gesture: Arriba | Confidence: 0.9700") is None
+
+
+def test_decide_with_board_decisions():
+    rest = [("reposo", 0.99)]
+    assert decide(rest, decisions=[("arriba", 0.97)]) == ("arriba", 0.97, 1)
+    assert decide(rest, decisions=[("abajo", 0.95), ("arriba", 0.99)]) == ("abajo", 0.95, 2)
+    assert decide(rest, decisions=[]) == ("reposo", None, 0)          # board saw no gesture
+    assert decide([], decisions=[]) == (None, None, 0)                # board silent
+    # the window-level lines do not override the board's decision
+    assert decide([("derecha", 0.99)], decisions=[]) == ("reposo", None, 0)
+
+
+def test_board_decisions_score_the_session(tmp_path):
+    # izquierda decided late (after the trial's still phase, before the next trial),
+    # derecha never decided, arriba decided as abajo
+    board = FakeSlidingBoard(confuse={"arriba": "abajo"}, missed={"derecha"},
+                             delay={"izquierda": 3.6})
+    path, schedule, _ = run_session(tmp_path, reps=2, practice=0, board=board)
+    session = read_session(path)
+    assert session["decides_on_board"]
+    rows = on_device_eval.score_sessions([session])
+    expect = {"abajo": "abajo", "arriba": "abajo", "derecha": "reposo",
+              "izquierda": "izquierda", "reposo": "reposo"}
+    assert [r["prediction"] for r in rows] == [expect[label] for label in schedule]
+    assert all(r["decided_on_board"] == 1 for r in rows)
+    assert summary_line(session).startswith("P1 (int8): 6/10 correct")
+    text = on_device_eval.report([session], rows, 0.9, "t.csv")
+    assert "first `[G]` decision" in text and "old firmware" not in text
+
+
+def test_old_sessions_keep_the_old_rule(tmp_path):
+    path, _, _ = run_session(tmp_path, reps=1, practice=0)
+    session = read_session(path)
+    assert not session["decides_on_board"]
+    text = on_device_eval.report([session], on_device_eval.score_sessions([session]), 0.9, "t.csv")
+    assert "old firmware" in text and "`[G]`" not in text
 
 
 def test_wilson_interval():

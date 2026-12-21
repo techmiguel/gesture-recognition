@@ -104,6 +104,12 @@ def main() -> None:
     images.append((int(extra["application_offset"], 0), app))
     images.sort()
 
+    # `pio run` builds the app but not always the bootloader image, which the
+    # platform otherwise makes only on upload: ask SCons for it by file name.
+    missing = [p for _, p in images if not p.is_file()]
+    if missing and not args.metadata:
+        subprocess.run(["pio", "run", "-d", str(args.project), "-e", args.env,
+                        *[a for p in missing for a in ("-t", str(p.resolve()))]], check=True)
     for offset, path in images:
         if not path.is_file():
             sys.exit(f"missing flash image {path} (offset {offset:#x}); build the env first")

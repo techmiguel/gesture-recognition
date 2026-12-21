@@ -6,7 +6,7 @@
 
 # Gesture Recognition — ESP32-S3 + MPU6050 + TFLite Micro
 
-5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.0% ± 0.4% test accuracy on a time-block holdout with no shared samples** (98.5% on the original random split; offline, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap.
+5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.0% ± 0.4% test accuracy on a time-block holdout with no shared samples** (98.5% on the original random split; offline, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap. An int8 version (119 KB) keeps the same offline accuracy; on-device latency and memory are not yet measured for either model.
 
 The pipeline is fully self-contained: a dedicated capture firmware streams 100 Hz IMU data over WebSocket to a Python labeling server; `train.py` trains, evaluates, and exports the model as a C byte array; the inference firmware embeds that array, applies hardcoded Z-score normalization, and writes float32 values directly into `input->data.f[]` — a design constraint that drives the deliberate choice of float32 over int8 quantization.
 
@@ -155,6 +155,14 @@ An MLP would flatten the `(100, 6)` input to a 600-element vector immediately, d
 | `norm_params.npz` | Per-axis Z-score parameters (copy values into firmware manually) |
 | `training_results.png` | Accuracy/loss curves and confusion matrix |
 
+`quantize.py` makes the int8 version of the published model, without retraining:
+
+| File | Description |
+|------|-------------|
+| `gesture_model_int8.tflite` | Full-integer TFLite graph (int8 in and out), 119 KB |
+| `esp32s3_inference/gesture_model_int8.h` | `const uint8_t gesture_model_int8_quant[]`, used when the firmware is built with `GR_MODEL_INT8=1` |
+| `results/int8_holdout.json` | float32 vs int8 on the 201 holdout windows |
+
 ---
 
 ## Deployment
@@ -183,15 +191,24 @@ TFLite Micro has no native Conv1D kernel; it lowers `Conv1D → ExpandDims + Con
 
 All TFLite objects (`MicroErrorReporter`, `MicroMutableOpResolver`, `MicroInterpreter`) are allocated on the heap inside `setup()` rather than as global-scope constructors, avoiding C++ static initialization-order issues at boot. The loop task stack is raised to 32 KB via `SET_LOOP_TASK_STACK_SIZE(32 * 1024)` to accommodate TFLite Micro's operator call depth during `Invoke()`.
 
-### Why float32 and not int8
+### float32 or int8
 
-Post-training int8 quantization would set the input tensor type to `kTfLiteInt8`, requiring the firmware to apply per-channel quantization scale and zero-point before writing to `input->data.int8[]`. The inference firmware instead normalizes and writes directly:
+The firmware builds with either model. The default is the published float32 model, which takes the normalized window directly:
 
 ```cpp
-input->data.f[i * NUM_AXES + j] = (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j];
+input->data.f[i * NUM_AXES + j] = x;   // x = (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j]
 ```
 
-This path is only valid when `input->type == kTfLiteFloat32`. Keeping the model in float32 eliminates the quantization preprocessing step, avoids any accuracy loss from weight quantization on a small (1001-sample) dataset, and keeps the inference code straightforward. The trade-off is a larger model (437 KB vs. ~110 KB for int8).
+Built with `GR_MODEL_INT8=1` (PlatformIO env `esp32s3_inference_int8`, or change the `#define` at the top of the sketch in Arduino IDE), it uses `gesture_model_int8.h` and quantizes the same value with the input tensor's own scale and zero point, then dequantizes the output scores:
+
+```cpp
+int q = (int)lroundf(x / input->params.scale) + input->params.zero_point;
+input->data.int8[i * NUM_AXES + j] = (int8_t)(q < -128 ? -128 : (q > 127 ? 127 : q));
+// ...
+float score = (output->data.int8[i] - output->params.zero_point) * output->params.scale;
+```
+
+At boot the firmware checks that the tensor types match the build and halts with a Serial error if they do not. Offline, the int8 model is 27 % of the float32 size with the same holdout accuracy (see [Results](#float32-vs-int8)).
 
 ### Why `ps_malloc()` is required for the tensor arena
 
@@ -224,6 +241,15 @@ The per-class metrics and confusion matrix below are for the published model on 
 
 All data was captured with the MPU6050 in one fixed orientation. The model has not been tested with the sensor mounted any other way, and it is not expected to generalise to another mount without data that covers rotation.
 
+### float32 vs int8
+
+| | Model size | Random holdout (201) | Time-block split, retrained (5 seeds, 990 test predictions) |
+|---|---|---|---|
+| float32 | 437 KB | 198 (98.5%) | 973 correct (98.3% ± 0.5%) |
+| int8 | 119 KB | 198 (98.5%) | 972 correct (98.2% ± 0.3%) |
+
+On the random holdout both models predict the same class for all 201 windows. On the block split, quantization costs one window in 990. The block runs here were retrained with TensorFlow 2.22 and land slightly above the published 98.0% ± 0.4% (training is not bit-for-bit reproducible across TensorFlow versions); the comparison is between the float32 and int8 conversions of the same trained model in each run. Details: [`server_python_capture_data/results/int8.md`](server_python_capture_data/results/int8.md). Latency and memory on the ESP32-S3 are not yet measured.
+
 ### Per-class metrics (derived from confusion matrix)
 
 | Class | Precision | Recall | F1-score | Test samples |
@@ -255,7 +281,9 @@ All 3 misclassifications occur between `abajo` and `arriba` only. `derecha`, `iz
 - the published `gesture_model_float32.tflite` reproduces the holdout result above (198 of 201, same split as `train.py`);
 - the C array in `esp32s3_inference/gesture_model.h` is byte-for-byte that model;
 - `NORM_MEAN`, `NORM_STD` and `GESTURE_NAMES` in the inference firmware match `norm_params.npz` and the label encoder;
-- the time-block split shares no IMU sample between training, validation and test.
+- the time-block split shares no IMU sample between training, validation and test;
+- the int8 model, run with the firmware's quantization math, scores 198 of 201 on the same holdout, and `gesture_model_int8.h` is byte-for-byte `gesture_model_int8.tflite`;
+- the firmware registers every TFLite op that either model uses.
 
 ```bash
 pip install -r tests/requirements.txt
@@ -291,7 +319,7 @@ pip install -r requirements.txt
 ```bash
 pip install platformio
 cd esp32s3_inference          # or firmware_esp32s3/firmware/esp32s3_capture
-pio run -t upload
+pio run -t upload             # inference: pio run -e esp32s3_inference -t upload (or esp32s3_inference_int8)
 pio device monitor            # 115200 baud
 ```
 
@@ -360,7 +388,9 @@ cd server_python_capture_data
 python train.py
 ```
 
-`python train.py --split block --seed 1` evaluates on the time-block split instead: it appends the result to `results/block_split_runs.jsonl` and leaves the published model files untouched.
+`python train.py --split block --seed 1` evaluates on the time-block split instead: it appends the result to `results/block_split_runs.jsonl` and leaves the published model files untouched. Adding `--int8` also converts that run's model to float32 and int8 TFLite and appends both scores to `results/int8_block_runs.jsonl`.
+
+`python quantize.py` writes the int8 version of the published model (`gesture_model_int8.tflite` and `esp32s3_inference/gesture_model_int8.h`). Run it again after retraining.
 
 When training completes, the script prints the normalization parameters:
 
@@ -414,7 +444,7 @@ Gesture: Arriba | Confidence: 0.9821
 ## Roadmap
 
 - [ ] Measure and document on-device inference latency (currently untracked in firmware)
-- [ ] Evaluate int8 quantization with explicit `input->data.int8[]` handling to reduce model flash footprint from 437 KB to ~110 KB
+- [x] Evaluate int8 quantization with explicit `input->data.int8[]` handling: 119 KB, same offline accuracy (latency on the chip still to measure)
 - [ ] Extend dataset to 8+ gesture classes
 - [x] Port firmware to PlatformIO for reproducible dependency pinning (built in CI)
 - [ ] Replace USB Serial output with BLE notifications for untethered operation

@@ -267,6 +267,24 @@ python tools/bench_summary.py server_python_capture_data/results/bench_*.log \
 
 `bench_summary.py` gives one row per log: median and maximum `Invoke()` and preprocessing time, arena used, the lowest free internal heap, free PSRAM, free loop stack and the effective sample rate.
 
+### On-device accuracy
+
+**Not yet measured.** The figure goes here, next to the offline 98.0% ± 0.4%, once three people have done the test below.
+
+`tools/protocol.py` runs one person's session: it announces each gesture in a seeded random order (20 of each class, after 5 unscored practice trials), gives 2 s to do it once and 1.2 s to hold still, and saves every line the firmware prints, with a PC timestamp, next to the gesture that was asked for. It reads the serial port itself rather than through `inference_server.py`, because that script keeps only the predictions at or above 0.90 and the test also has to count the ones below. With the inference firmware flashed, the IMU mounted as during capture and the serial monitor closed:
+
+```bash
+python tools/protocol.py --port COM3 --person P1 --seed 1   # about 8 minutes, a break halfway
+python tools/protocol.py --port COM3 --person P2 --seed 2
+python tools/protocol.py --port COM3 --person P3 --seed 3
+python tools/on_device_eval.py server_python_capture_data/results/on_device_YYYYMMDD \
+    --out server_python_capture_data/results/on_device_YYYYMMDD.md
+```
+
+Use anonymous IDs: the session files are meant to be committed. `on_device_eval.py` writes the confusion matrix (with a "no decision" column), accuracy per person, the no-decision rate and every trial, plus a CSV with one row per trial. A trial's prediction is the highest-scoring gesture at or above 0.90 among the inferences that arrived during it; rest counts only when nothing else was confident, and a trial with no confident inference is "no decision" and counts as an error.
+
+Expect the figure to come out below the offline one for a reason that is not the model: the firmware classifies back-to-back 1 s windows that start wherever they start, so a gesture is usually split across two of them, whereas each training window ended when the operator pressed the key right after the gesture.
+
 ### Per-class metrics (derived from confusion matrix)
 
 | Class | Precision | Recall | F1-score | Test samples |

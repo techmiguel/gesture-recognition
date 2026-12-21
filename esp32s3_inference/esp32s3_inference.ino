@@ -45,9 +45,14 @@ static const char* GESTURE_NAMES[NUM_CLASSES] = {
     "Abajo", "Arriba", "Derecha", "Izquierda", "Reposo"
 };
 
-MPU6050 mpu;
-float   window_buf[WINDOW_SIZE][NUM_AXES];
-int     window_idx = 0;
+// Sensor setup and sampling identical to the capture firmware, so the model
+// sees the same signal it was trained on: 100 Hz, DLPF ~44 Hz, I2C 400 kHz.
+static const uint32_t SAMPLE_INTERVAL_US = 10000;   // 100 Hz
+
+MPU6050  mpu;
+float    window_buf[WINDOW_SIZE][NUM_AXES];
+int      window_idx   = 0;
+uint32_t lastSampleUs = 0;
 
 void setup() {
     esp_task_wdt_deinit();
@@ -63,11 +68,15 @@ void setup() {
     }
 
     Wire.begin(8, 9);
+    Wire.setClock(400000);
     mpu.initialize();
     if (!mpu.testConnection()) {
         Serial.println("ERROR: MPU6050 not responding");
         while (true) { delay(1000); }
     }
+    mpu.setFullScaleAccelRange(MPU6050_ACCEL_FS_2);    // ±2g, as in capture
+    mpu.setFullScaleGyroRange(MPU6050_GYRO_FS_250);    // ±250 °/s, as in capture
+    mpu.setDLPFMode(MPU6050_DLPF_BW_42);               // as in capture
     Serial.println("MPU6050 OK");
 
     // All TFLite objects live on the heap, created inside setup()
@@ -103,6 +112,10 @@ void setup() {
 }
 
 void loop() {
+    uint32_t now = micros();
+    if ((now - lastSampleUs) < SAMPLE_INTERVAL_US) return;
+    lastSampleUs = now;
+
     int16_t ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw;
     mpu.getMotion6(&ax_raw, &ay_raw, &az_raw, &gx_raw, &gy_raw, &gz_raw);
 
@@ -165,6 +178,4 @@ void loop() {
             }
         }
     }
-
-    delay(10);
 }

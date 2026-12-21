@@ -17,6 +17,10 @@
 #   python train.py --split block --seed 1   # time-block split, evaluation only:
 #                                            # appends to results/block_split_runs.jsonl
 #                                            # and leaves the published artifacts untouched
+#   python train.py --split block --seed 1 --int8
+#                                            # same training, then float32 vs int8 TFLite
+#                                            # on the block test set; appends to
+#                                            # results/int8_block_runs.jsonl instead
 # =============================================================================
 
 import argparse
@@ -35,7 +39,11 @@ from splits import block_split
 parser = argparse.ArgumentParser()
 parser.add_argument("--split", choices=["random", "block"], default="random")
 parser.add_argument("--seed", type=int, default=None, help="seeds weight init and shuffling")
+parser.add_argument("--int8", action="store_true",
+                    help="block split only: compare float32 and int8 TFLite on the test set")
 args = parser.parse_args()
+if args.int8 and args.split != "block":
+    parser.error("--int8 needs --split block (the published int8 model comes from quantize.py)")
 if args.seed is not None:
     tf.keras.utils.set_random_seed(args.seed)
 
@@ -208,6 +216,21 @@ for i, j in itertools.product(range(cm.shape[0]), range(cm.shape[1])):
                  color="white" if cm[i, j] > cm.max() / 2 else "black")
 
 plt.tight_layout()
+if args.int8:
+    from quant import tflite_probs, to_float32_tflite, to_int8_tflite
+    run = {"seed": args.seed, "test": len(y_test), "keras_correct": int((y_pred == y_test).sum()),
+           "classes": list(le.classes_)}
+    for name, b in (("float32", to_float32_tflite(model)),
+                    ("int8", to_int8_tflite(model, X_train_norm))):
+        pred = tflite_probs(b, X_test_norm).argmax(axis=1)
+        run[name] = {"bytes": len(b), "correct": int((pred == y_test).sum()),
+                     "confusion": confusion_matrix(y_test, pred, labels=range(NUM_CLASSES)).tolist()}
+        print(f"  {name:<8}: {len(b):>7} bytes | {run[name]['correct']}/{len(y_test)} correct")
+    os.makedirs("results", exist_ok=True)
+    with open("results/int8_block_runs.jsonl", "a") as f:
+        f.write(json.dumps(run) + "\n")
+    print("\n  Run appended to results/int8_block_runs.jsonl (published artifacts untouched)")
+    raise SystemExit
 if args.split == "block":
     os.makedirs("results", exist_ok=True)
     with open("results/block_split_runs.jsonl", "a") as f:

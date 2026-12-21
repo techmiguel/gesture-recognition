@@ -6,7 +6,21 @@
 #include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "esp_task_wdt.h"
 
+// Model selection, at build time:
+//   GR_MODEL_INT8 0 (default): float32 model, gesture_model.h (437 KB)
+//   GR_MODEL_INT8 1          : int8 model,    gesture_model_int8.h (119 KB, made by quantize.py)
+// PlatformIO: env esp32s3_inference_int8. Arduino IDE: change the 0 below to 1.
+#ifndef GR_MODEL_INT8
+#define GR_MODEL_INT8 0
+#endif
+
+#if GR_MODEL_INT8
+#include "gesture_model_int8.h"
+#define GR_MODEL_DATA gesture_model_int8_quant
+#else
 #include "gesture_model.h"
+#define GR_MODEL_DATA gesture_model_int8_tflite   // legacy name: this array is float32
+#endif
 
 SET_LOOP_TASK_STACK_SIZE(32 * 1024);
 
@@ -69,7 +83,7 @@ void setup() {
     op_resolver->AddStridedSlice();
     op_resolver->AddPack();
 
-    const tflite::Model* model = tflite::GetModel(gesture_model_int8_tflite);
+    const tflite::Model* model = tflite::GetModel(GR_MODEL_DATA);
 
     interpreter = new tflite::MicroInterpreter(
         model, *op_resolver, tensor_arena, TENSOR_ARENA_SIZE,
@@ -80,7 +94,12 @@ void setup() {
         Serial.println("ERROR: AllocateTensors failed");
         while (true) { delay(1000); }
     }
-    Serial.println("Model loaded OK");
+    TfLiteType expected = GR_MODEL_INT8 ? kTfLiteInt8 : kTfLiteFloat32;
+    if (interpreter->input(0)->type != expected || interpreter->output(0)->type != expected) {
+        Serial.println("ERROR: model tensor type does not match GR_MODEL_INT8");
+        while (true) { delay(1000); }
+    }
+    Serial.println(GR_MODEL_INT8 ? "Model loaded OK (int8)" : "Model loaded OK (float32)");
 }
 
 void loop() {
@@ -100,12 +119,22 @@ void loop() {
     window_idx = (window_idx + 1) % WINDOW_SIZE;
 
     if (window_idx == 0) {
-        // float32 model: write straight into input->data.f
         TfLiteTensor* input = interpreter->input(0);
+#if GR_MODEL_INT8
+        // int8 model: q = round(x / scale) + zero_point, clipped to int8
+        const float in_scale = input->params.scale;
+        const int   in_zp    = input->params.zero_point;
+#endif
         for (int i = 0; i < WINDOW_SIZE; i++) {
             for (int j = 0; j < NUM_AXES; j++) {
-                input->data.f[i * NUM_AXES + j] =
-                    (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j];
+                float x = (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j];
+#if GR_MODEL_INT8
+                int q = (int)lroundf(x / in_scale) + in_zp;
+                input->data.int8[i * NUM_AXES + j] =
+                    (int8_t)(q < -128 ? -128 : (q > 127 ? 127 : q));
+#else
+                input->data.f[i * NUM_AXES + j] = x;   // float32 model
+#endif
             }
         }
 
@@ -115,7 +144,12 @@ void loop() {
             float max_score       = -1.0f;
             int   predicted_class = -1;
             for (int i = 0; i < NUM_CLASSES; i++) {
+#if GR_MODEL_INT8
+                float score = (output->data.int8[i] - output->params.zero_point)
+                              * output->params.scale;
+#else
                 float score = output->data.f[i];
+#endif
                 if (score > max_score) {
                     max_score       = score;
                     predicted_class = i;

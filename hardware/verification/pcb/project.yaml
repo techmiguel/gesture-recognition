@@ -1,0 +1,3 @@
+name: "gesture-board"
+status: dev            # dev | release   (set by `kicadverify release`)
+reviewer_model: opus

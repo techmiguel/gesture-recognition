@@ -1,0 +1,9 @@
+# Footprints outside kicad-verify's default list, compared with their datasheets on 2026-12-21.
+# ESP32-S3-WROOM-1 datasheet Fig. 11-1: 40 pads 1.5 x 0.9 mm at 1.27 mm pitch, side rows 17.5 mm
+# apart, pins 1-14 spanning 16.51 mm: the KiCad footprint matches. Its ground pad is 3.9 mm
+# (datasheet 3.7 mm) and its 0.2 mm via holes were removed on this board (JLCPCB standard drill 0.3 mm).
+RF_Module:ESP32-S3-WROOM-1
+# MPU-6000/6050 PS rev 3.4 section 11: 0.5 mm pitch, land 0.35 x 0.85 mm, pad extent 4.8 mm; the
+# KiCad footprint has 0.3 x 0.85 mm lands with a 4.75 mm extent and no centre pad (the datasheet
+# says not to solder the exposed pad).
+Sensor_Motion:InvenSense_QFN-24_4x4mm_P0.5mm

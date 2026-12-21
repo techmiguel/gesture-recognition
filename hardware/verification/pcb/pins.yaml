@@ -1,0 +1,8 @@
+# Critical pins copied from the DATASHEETS (not from the schematic). Prefix ~ means regex.
+U4: {1: GND, 2: "+3V3", 3: "~.*EN", 13: "~.*USB_DN", 14: "~.*USB_DP", 40: GND}   # ESP32-S3-WROOM-1 Table 3-1
+U5: {8: "+3V3", 9: GND, 13: "+3V3", 18: GND, 23: "~.*I2C_SCL", 24: "~.*I2C_SDA"} # MPU-6050 PS rev 3.4, 7.1 pin out
+U2: {1: "~.*CHG_STAT", 2: GND, 3: "~.*VBAT", 4: VBUS, 5: "~.*CHG_PROG"}            # MCP73831 SOT-23-5: STAT VSS VBAT VDD PROG
+U3: {1: "~.*VSYS", 2: GND, 3: "~.*VSYS", 5: "+3V3"}                                # AP2112K SOT-25: VIN GND EN NC VOUT
+U1: {2: GND, 5: VBUS}                                                              # USBLC6-2SC6: 2 GND, 5 VBUS
+Q1: {1: VBUS, 2: "~.*VSYS", 3: "~.*VBAT"}                                          # AO3401A SOT-23: 1 G, 2 S, 3 D
+J1: {A4: VBUS, B4: VBUS, A1: GND, B1: GND, A5: "~.*CC1", B5: "~.*CC2"}           # USB Type-C receptacle

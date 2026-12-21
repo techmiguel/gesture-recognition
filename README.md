@@ -469,6 +469,7 @@ Gesture: Arriba | Confidence: 0.9821
 - [ ] Extend dataset to 8+ gesture classes
 - [x] Port firmware to PlatformIO for reproducible dependency pinning (built in CI)
 - [ ] Replace USB Serial output with BLE notifications for untethered operation
+- [ ] Custom board with battery: designed in KiCad ([`hardware/`](hardware/RESULTS.md), design only, not fabricated yet)
 
 ---
 

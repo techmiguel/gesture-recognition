@@ -5,6 +5,8 @@
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
 
 // Model selection, at build time:
 //   GR_MODEL_INT8 0 (default): float32 model, gesture_model.h (437 KB)
@@ -53,6 +55,31 @@ MPU6050  mpu;
 float    window_buf[WINDOW_SIZE][NUM_AXES];
 int      window_idx   = 0;
 uint32_t lastSampleUs = 0;
+
+// On-device measurements (task GR-C4). Every inference prints one [T] line and
+// every BENCH_EVERY inferences a [BENCH] summary; tools/bench_summary.py turns a
+// serial log of them into the README table. Times in microseconds.
+static const uint32_t BENCH_EVERY = 10;
+
+struct Stat {
+    uint64_t sum = 0;
+    uint32_t max = 0;
+    void add(uint32_t v) { sum += v; if (v > max) max = v; }
+    void reset()         { sum = 0; max = 0; }
+};
+
+static Stat     pre_stat, invoke_stat;
+static uint32_t inference_count = 0;
+static uint32_t window_start_us = 0;
+
+static void printMemory() {
+    Serial.printf(" heap_int_free=%u heap_int_min=%u psram_free=%u arena_used=%u stack_free=%u\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                  (unsigned)interpreter->arena_used_bytes(),
+                  (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+}
 
 void setup() {
     esp_task_wdt_deinit();
@@ -109,12 +136,24 @@ void setup() {
         while (true) { delay(1000); }
     }
     Serial.println(GR_MODEL_INT8 ? "Model loaded OK (int8)" : "Model loaded OK (float32)");
+
+#if GR_MODEL_INT8
+    const unsigned model_bytes = gesture_model_int8_quant_len;
+#else
+    const unsigned model_bytes = gesture_model_int8_tflite_len;
+#endif
+    Serial.printf("[BOOT] model=%s model_bytes=%u arena_size=%u psram_size=%u",
+                  GR_MODEL_INT8 ? "int8" : "float32", model_bytes,
+                  (unsigned)TENSOR_ARENA_SIZE, (unsigned)ESP.getPsramSize());
+    printMemory();
 }
 
 void loop() {
     uint32_t now = micros();
     if ((now - lastSampleUs) < SAMPLE_INTERVAL_US) return;
     lastSampleUs = now;
+
+    if (window_idx == 0) window_start_us = now;
 
     int16_t ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw;
     mpu.getMotion6(&ax_raw, &ay_raw, &az_raw, &gx_raw, &gy_raw, &gz_raw);
@@ -132,6 +171,8 @@ void loop() {
     window_idx = (window_idx + 1) % WINDOW_SIZE;
 
     if (window_idx == 0) {
+        const uint32_t window_us = now - window_start_us;   // first to last sample
+        const int64_t  t0 = esp_timer_get_time();
         TfLiteTensor* input = interpreter->input(0);
 #if GR_MODEL_INT8
         // int8 model: q = round(x / scale) + zero_point, clipped to int8
@@ -151,7 +192,17 @@ void loop() {
             }
         }
 
-        if (interpreter->Invoke() == kTfLiteOk) {
+        const int64_t t1 = esp_timer_get_time();
+        const TfLiteStatus status = interpreter->Invoke();
+        const int64_t t2 = esp_timer_get_time();
+        const uint32_t pre_us = (uint32_t)(t1 - t0), invoke_us = (uint32_t)(t2 - t1);
+        pre_stat.add(pre_us);
+        invoke_stat.add(invoke_us);
+        inference_count++;
+
+        if (status != kTfLiteOk) {
+            Serial.println("ERROR: Invoke failed");
+        } else {
             TfLiteTensor* output = interpreter->output(0);
 
             float max_score       = -1.0f;
@@ -169,6 +220,10 @@ void loop() {
                 }
             }
 
+            Serial.printf("[T] n=%u pre_us=%u invoke_us=%u window_us=%u class=%s score=%.4f\n",
+                          (unsigned)inference_count, (unsigned)pre_us, (unsigned)invoke_us,
+                          (unsigned)window_us, GESTURE_NAMES[predicted_class], max_score);
+
             const float CONFIDENCE_THRESHOLD = 0.90f;
             if (max_score >= CONFIDENCE_THRESHOLD) {
                 Serial.print("Gesture: ");
@@ -176,6 +231,16 @@ void loop() {
                 Serial.print(" | Confidence: ");
                 Serial.println(max_score, 4);
             }
+        }
+
+        if (inference_count % BENCH_EVERY == 0) {
+            Serial.printf("[BENCH] n=%u model=%s pre_us_mean=%u pre_us_max=%u invoke_us_mean=%u invoke_us_max=%u",
+                          (unsigned)inference_count, GR_MODEL_INT8 ? "int8" : "float32",
+                          (unsigned)(pre_stat.sum / BENCH_EVERY), (unsigned)pre_stat.max,
+                          (unsigned)(invoke_stat.sum / BENCH_EVERY), (unsigned)invoke_stat.max);
+            printMemory();
+            pre_stat.reset();
+            invoke_stat.reset();
         }
     }
 }

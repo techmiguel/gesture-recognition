@@ -250,6 +250,23 @@ All data was captured with the MPU6050 in one fixed orientation. The model has n
 
 On the random holdout both models predict the same class for all 201 windows. On the block split, quantization costs one window in 990. The block runs here were retrained with TensorFlow 2.22 and land slightly above the published 98.0% ± 0.4% (training is not bit-for-bit reproducible across TensorFlow versions); the comparison is between the float32 and int8 conversions of the same trained model in each run. Details: [`server_python_capture_data/results/int8.md`](server_python_capture_data/results/int8.md). Latency and memory on the ESP32-S3 are not yet measured.
 
+### On-device latency and memory
+
+**Not yet measured.** The inference firmware prints what is needed; the numbers go here once logs from the board are in `server_python_capture_data/results/`.
+
+Every inference prints a `[T]` line (preprocessing and `Invoke()` time from `esp_timer_get_time()`, the time the 100-sample window took, the top class and its score), every 10 inferences a `[BENCH]` line with mean and maximum times plus free internal heap (current and lowest), free PSRAM, `arena_used_bytes()` and free loop-task stack, and boot prints a `[BOOT]` line with the same memory figures. To measure both models (5 minutes each, serial monitor closed):
+
+```bash
+cd esp32s3_inference && pio run -e esp32s3_inference -t upload && cd ..
+python tools/serial_log.py --port COM3 --seconds 300 --out server_python_capture_data/results/bench_float32.log
+cd esp32s3_inference && pio run -e esp32s3_inference_int8 -t upload && cd ..
+python tools/serial_log.py --port COM3 --seconds 300 --out server_python_capture_data/results/bench_int8.log
+python tools/bench_summary.py server_python_capture_data/results/bench_*.log \
+    --out server_python_capture_data/results/on_device_bench.md
+```
+
+`bench_summary.py` gives one row per log: median and maximum `Invoke()` and preprocessing time, arena used, the lowest free internal heap, free PSRAM, free loop stack and the effective sample rate.
+
 ### Per-class metrics (derived from confusion matrix)
 
 | Class | Precision | Recall | F1-score | Test samples |
@@ -283,7 +300,8 @@ All 3 misclassifications occur between `abajo` and `arriba` only. `derecha`, `iz
 - `NORM_MEAN`, `NORM_STD` and `GESTURE_NAMES` in the inference firmware match `norm_params.npz` and the label encoder;
 - the time-block split shares no IMU sample between training, validation and test;
 - the int8 model, run with the firmware's quantization math, scores 198 of 201 on the same holdout, and `gesture_model_int8.h` is byte-for-byte `gesture_model_int8.tflite`;
-- the firmware registers every TFLite op that either model uses.
+- the firmware registers every TFLite op that either model uses;
+- `tools/bench_summary.py` parses the firmware's `[BOOT]`, `[T]` and `[BENCH]` lines (synthetic log).
 
 ```bash
 pip install -r tests/requirements.txt
@@ -413,8 +431,11 @@ Open `esp32s3_inference/esp32s3_inference.ino` in Arduino IDE and flash (or `pio
 ```
 === BOOT ===
 MPU6050 OK
-Model loaded OK
+Model loaded OK (float32)
+[BOOT] model=float32 model_bytes=447224 arena_size=307200 ...
 ```
+
+After each 1-second window the firmware prints a `[T]` timing line, and a `Gesture:` line when the top score is at least 0.90.
 
 If `ps_malloc` fails, Serial will print `ERROR: ps_malloc failed` — verify that PSRAM is set to `OPI PSRAM` in board settings.
 
@@ -431,7 +452,7 @@ python inference_server.py --port COM3         # Windows
 python inference_server.py --port /dev/ttyUSB0 # Linux/macOS
 ```
 
-The firmware outputs only predictions with confidence ≥ 0.90:
+`inference_server.py` reads only the prediction lines with confidence ≥ 0.90:
 
 ```
 Gesture: Arriba | Confidence: 0.9821
@@ -443,7 +464,7 @@ Gesture: Arriba | Confidence: 0.9821
 
 ## Roadmap
 
-- [ ] Measure and document on-device inference latency (currently untracked in firmware)
+- [ ] Measure and document on-device inference latency and memory (the firmware prints them; see [On-device latency and memory](#on-device-latency-and-memory))
 - [x] Evaluate int8 quantization with explicit `input->data.int8[]` handling: 119 KB, same offline accuracy (latency on the chip still to measure)
 - [ ] Extend dataset to 8+ gesture classes
 - [x] Port firmware to PlatformIO for reproducible dependency pinning (built in CI)

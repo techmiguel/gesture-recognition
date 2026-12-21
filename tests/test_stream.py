@@ -106,6 +106,19 @@ def test_sliding_window_on_recorded_gestures(simulation, model, capsys):
     assert m["latency_p95"] < 1.5
 
 
+def test_hop_20_is_a_working_fallback(tmp_path, capsys):
+    """If Invoke() is too slow for a window every 100 ms, -DGR_HOP=20 is the way out."""
+    exe = stream_sim.build_harness(tmp_path, hop=20)
+    stream = np.random.default_rng(1).normal(size=(250, 6)).astype(np.float32)
+    counts, _ = stream_sim.harness_windows(exe, stream)
+    assert list(counts) == [100, 120, 140, 160, 180, 200, 220, 240]
+    model = stream_sim.TFLiteModel(DATA / "gesture_model_float32.tflite")
+    m = stream_sim.run([model], exe, modes=("captured",), hop=20)[("captured", "float32")]
+    with capsys.disabled():
+        print("\n[stream_sim] hop=20 float32: " + ", ".join(f"{k}={v}" for k, v in m.items()))
+    assert m["correct"] >= 196 and m["false_on_rest"] == 0 and m["latency_p95"] < 2.0
+
+
 def test_report_covers_both_streams_and_models(simulation, capsys):
     text = stream_sim.report(simulation, stream_sim.hop_from_header())
     for row in ("| captured | float32 |", "| captured | int8 |",

@@ -6,7 +6,7 @@
 
 # Gesture Recognition — ESP32-S3 + MPU6050 + TFLite Micro
 
-5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies 1-second windows of 6-axis MPU6050 data at 1 Hz with **98.0% ± 0.4% test accuracy on a time-block holdout with no shared samples** (98.5% on the original random split; offline, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap. An int8 version (119 KB) keeps the same offline accuracy; on-device latency and memory are not yet measured for either model.
+5-class directional gesture classifier running fully on-device on an ESP32-S3: a two-block Conv1D model (~110K parameters, float32, 437 KB) classifies a sliding 1-second window of 6-axis MPU6050 data every 100 ms, with one decision per gesture, and reaches **98.0% ± 0.4% test accuracy on a time-block holdout with no shared samples** (98.5% on the original random split; offline, IMU in one fixed mount), deploying via TFLite Micro with a 300 KB tensor arena allocated in OPI PSRAM using `ps_malloc()` — required because the model overflows the ESP32-S3's internal DRAM heap. An int8 version (119 KB) keeps the same offline accuracy; on-device latency and memory are not yet measured for either model.
 
 The pipeline is fully self-contained: a dedicated capture firmware streams 100 Hz IMU data over WebSocket to a Python labeling server; `train.py` trains, evaluates, and exports the model as a C byte array; the inference firmware embeds that array, applies hardcoded Z-score normalization, and writes float32 values directly into `input->data.f[]` — a design constraint that drives the deliberate choice of float32 over int8 quantization.
 
@@ -44,7 +44,7 @@ The pipeline is fully self-contained: a dedicated capture firmware streams 100 H
 ║                                                                                ║
 ║  [MPU6050] ──I2C──► [ESP32-S3 TFLite Micro] ──Serial 115200──► [inference_server.py]
 ║   100 Hz              300 KB tensor arena in PSRAM              CSV log + console
-║                        ps_malloc(), Invoke() @ 1 Hz             conf ≥ 0.90 threshold
+║                        ps_malloc(), Invoke() every 100 ms       1 decision per gesture
 ╚════════════════════════════════════════════════════════════════════════════════╝
 ```
 
@@ -196,7 +196,7 @@ All TFLite objects (`MicroErrorReporter`, `MicroMutableOpResolver`, `MicroInterp
 The firmware builds with either model. The default is the published float32 model, which takes the normalized window directly:
 
 ```cpp
-input->data.f[i * NUM_AXES + j] = x;   // x = (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j]
+input->data.f[i * NUM_AXES + j] = x;   // x = (ring.at(i)[j] - NORM_MEAN[j]) / NORM_STD[j]
 ```
 
 Built with `GR_MODEL_INT8=1` (PlatformIO env `esp32s3_inference_int8`, or change the `#define` at the top of the sketch in Arduino IDE), it uses `gesture_model_int8.h` and quantizes the same value with the input tensor's own scale and zero point, then dequantizes the output scores:
@@ -209,6 +209,29 @@ float score = (output->data.int8[i] - output->params.zero_point) * output->param
 ```
 
 At boot the firmware checks that the tensor types match the build and halts with a Serial error if they do not. Offline, the int8 model is 27 % of the float32 size with the same holdout accuracy (see [Results](#float32-vs-int8)).
+
+### Sliding window: one decision per gesture
+
+The training windows were not cut around the gesture by any rule: `capture_server.py` saves the last 100 samples when the operator presses the key. In the published dataset the key was pressed while the hand was still moving (in over 80 % of the directional windows the gyroscope is still above 40 °/s in the last 5 samples), the last movement starts between about 5 and 65 samples before the end of the window depending on class and window, and more than half of the windows begin with the tail of an earlier movement. So no single point of the gesture (its start, its end) is where the training windows end, which rules out waiting for the movement to stop, and a motion trigger with a fixed delay would need a different delay per class. Back-to-back 1 s windows on the device, on the other hand, cut most gestures in two.
+
+The firmware therefore classifies the last 100 samples every 10 samples (100 ms). Some of those windows always line up with the gesture as in training; the ones that only catch its start or its end sometimes give a confident wrong class, but in fewer windows. `gr::GestureDecider` (`esp32s3_inference/gesture_stream.h`) turns the stream of predictions into one decision per gesture:
+
+- a window **votes** for a class when its top class is a gesture (not `reposo`) with a score of at least 0.90;
+- the first vote opens an **event**; 4 windows in a row without a vote (400 ms) close it, or 30 windows (3 s) in total;
+- the event is decided for the class with the most votes (ties: the higher summed score), printed as a `[G]` line and as the `Gesture:` line that `inference_server.py` reads, with the mean score of the winning votes as its confidence.
+
+The decision comes about 1 s after the gesture ends, when the gesture has left the window. Sampling runs in its own FreeRTOS task on core 0 every 10 ms and hands samples to `loop()` through a 64-sample queue, so `Invoke()` never delays a sample; `[BENCH]` reports any sample lost because inference fell behind (`dropped=`) and the queue backlog. If `Invoke()` turns out to take more than about 100 ms on the board, build with `-DGR_HOP=20` (or `python tools/stream_sim.py --hop 20` to see it on the host): a window every 200 ms still finds the captured gestures in the simulation below, and decides about 0.3 s later (`tests/test_stream.py` checks it). `GR_HOP`, `GR_END_QUIET` and `GR_MAX_EVENT` can be set the same way; `[BOOT]` prints the values in use.
+
+`gesture_stream.h` has no Arduino dependency. `tests/host/stream_harness.cpp` compiles it on the PC, and `tools/stream_sim.py` replays each of the 201 holdout windows as a continuous stream (recorded rest, the window, recorded rest) through that same C++ with both published models. Results in [`results/streaming_sim.md`](server_python_capture_data/results/streaming_sim.md):
+
+| Stream | Model | Back-to-back correct | Sliding correct | Missed | Wrong gesture | Gesture on rest | Extra decisions | Decision after the gesture (median / p95) |
+|---|---|---|---|---|---|---|---|---|
+| captured | float32 | 153/201 (76.1%) | **197/201 (98.0%)** | 0 | 4 | 0 of 40 | 0 | 0.90 / 1.11 s |
+| captured | int8 | 153/201 (76.1%) | **197/201 (98.0%)** | 0 | 4 | 0 of 40 | 0 | 0.90 / 1.11 s |
+| isolated | float32 | 104/201 (51.7%) | **176/201 (87.6%)** | 9 | 16 | 0 of 40 | 4 | 0.90 / 1.10 s |
+| isolated | int8 | 104/201 (51.7%) | **179/201 (89.1%)** | 8 | 14 | 0 of 40 | 3 | 0.90 / 1.10 s |
+
+*Captured* puts the whole recorded window in the stream, so the gesture looks as it did in training. *Isolated* keeps only its last movement, after rest, which is how the person in the on-device test does it (hold still, gesture, hold still) and is not what the training windows look like: most of the drop there is the model, not the windowing, and only new captures of isolated gestures can fix it. These are simulations on recorded data with spliced streams (the recorded windows end mid-movement, so what follows them is a 10-sample blend into rest); the figure that counts is the on-device test below.
 
 ### Why `ps_malloc()` is required for the tensor arena
 
@@ -254,7 +277,7 @@ On the random holdout both models predict the same class for all 201 windows. On
 
 **Not yet measured.** The inference firmware prints what is needed; the numbers go here once logs from the board are in `server_python_capture_data/results/`.
 
-Every inference prints a `[T]` line (preprocessing and `Invoke()` time from `esp_timer_get_time()`, the time the 100-sample window took, the top class and its score), every 10 inferences a `[BENCH]` line with mean and maximum times plus free internal heap (current and lowest), free PSRAM, `arena_used_bytes()` and free loop-task stack, and boot prints a `[BOOT]` line with the same memory figures. To measure both models (5 minutes each, serial monitor closed):
+Every inference (one per 100 ms) prints a `[T]` line (preprocessing and `Invoke()` time from `esp_timer_get_time()`, the time the 100-sample window took, the top class and its score), every 100 inferences a `[BENCH]` line with mean and maximum times, the samples lost so far because inference fell behind and the samples waiting in the queue, plus free internal heap (current and lowest), free PSRAM, `arena_used_bytes()` and free loop-task stack, and boot prints a `[BOOT]` line with the same memory figures and the windowing settings. To measure both models (5 minutes each, serial monitor closed):
 
 ```bash
 cd esp32s3_inference && pio run -e esp32s3_inference -t upload && cd ..
@@ -265,13 +288,13 @@ python tools/bench_summary.py server_python_capture_data/results/bench_*.log \
     --out server_python_capture_data/results/on_device_bench.md
 ```
 
-`bench_summary.py` gives one row per log: median and maximum `Invoke()` and preprocessing time, arena used, the lowest free internal heap, free PSRAM, free loop stack and the effective sample rate.
+`bench_summary.py` gives one row per log: median and maximum `Invoke()` and preprocessing time, arena used, the lowest free internal heap, free PSRAM, free loop stack, the effective sample rate and the samples dropped.
 
 ### On-device accuracy
 
 **Not yet measured.** The figure goes here, next to the offline 98.0% ± 0.4%, once three people have done the test below.
 
-`tools/protocol.py` runs one person's session: it announces each gesture in a seeded random order (20 of each class, after 5 unscored practice trials), gives 2 s to do it once and 1.2 s to hold still, and saves every line the firmware prints, with a PC timestamp, next to the gesture that was asked for. It reads the serial port itself rather than through `inference_server.py`, because that script keeps only the predictions at or above 0.90 and the test also has to count the ones below. With the inference firmware flashed, the IMU mounted as during capture and the serial monitor closed:
+`tools/protocol.py` runs one person's session: it announces each gesture in a seeded random order (20 of each class, after 5 unscored practice trials), gives 2 s to do it once and 1.2 s to hold still, and saves every line the firmware prints, with a PC timestamp, next to the gesture that was asked for. It reads the serial port itself rather than through `inference_server.py`, because that script keeps only the `Gesture:` decisions and adds its own timestamps, while the test also keeps every per-window line and the time each line arrived. With the inference firmware flashed, the IMU mounted as during capture and the serial monitor closed:
 
 ```bash
 python tools/protocol.py --port COM3 --person P1 --seed 1   # about 8 minutes, a break halfway
@@ -281,9 +304,9 @@ python tools/on_device_eval.py server_python_capture_data/results/on_device_YYYY
     --out server_python_capture_data/results/on_device_YYYYMMDD.md
 ```
 
-Use anonymous IDs: the session files are meant to be committed. `on_device_eval.py` writes the confusion matrix (with a "no decision" column), accuracy per person, the no-decision rate and every trial, plus a CSV with one row per trial. A trial's prediction is the highest-scoring gesture at or above 0.90 among the inferences that arrived during it; rest counts only when nothing else was confident, and a trial with no confident inference is "no decision" and counts as an error.
+Use anonymous IDs: the session files are meant to be committed. `on_device_eval.py` writes the confusion matrix (with a "no decision" column), accuracy per person, the no-decision rate and every trial, plus a CSV with one row per trial. A trial's prediction is the board's own first `[G]` decision while it runs (or before the next trial starts, since the decision comes about 1 s after the gesture); a trial without one is rest, and a trial in which no inference arrived at all is "no decision" and counts as an error. Sessions recorded with the old firmware (back-to-back windows, no `[G]` lines) are still scored with the old rule: the highest-scoring gesture at or above 0.90 among the inferences of the trial.
 
-Expect the figure to come out below the offline one for a reason that is not the model: the firmware classifies back-to-back 1 s windows that start wherever they start, so a gesture is usually split across two of them, whereas each training window ended when the operator pressed the key right after the gesture.
+Expect the figure to come out below the offline one: the simulation above drops to 88–89 % when the gesture is done after holding still, as in this test, because the training windows were captured differently (see [Sliding window](#sliding-window-one-decision-per-gesture)).
 
 ### Per-class metrics (derived from confusion matrix)
 
@@ -319,7 +342,9 @@ All 3 misclassifications occur between `abajo` and `arriba` only. `derecha`, `iz
 - the time-block split shares no IMU sample between training, validation and test;
 - the int8 model, run with the firmware's quantization math, scores 198 of 201 on the same holdout, and `gesture_model_int8.h` is byte-for-byte `gesture_model_int8.tflite`;
 - the firmware registers every TFLite op that either model uses;
-- `tools/bench_summary.py` parses the firmware's `[BOOT]`, `[T]` and `[BENCH]` lines (synthetic log).
+- `tools/bench_summary.py` parses the firmware's `[BOOT]`, `[T]` and `[BENCH]` lines (synthetic log);
+- `tests/test_stream.py` compiles `gesture_stream.h` on the host: the ring gives the last 100 samples every 10, the decider gives one decision per gesture (synthetic votes), and on the holdout replayed as streams the sliding window finds the captured gestures with both models and beats back-to-back windows (it prints the table in `results/streaming_sim.md`; needs `g++`);
+- `tools/protocol.py` and `tools/on_device_eval.py` score fake sessions of the old and the current firmware.
 
 ```bash
 pip install -r tests/requirements.txt
@@ -453,7 +478,7 @@ Model loaded OK (float32)
 [BOOT] model=float32 model_bytes=447224 arena_size=307200 ...
 ```
 
-After each 1-second window the firmware prints a `[T]` timing line, and a `Gesture:` line when the top score is at least 0.90.
+Every 100 ms the firmware prints a `[T]` line for the window it just classified. About 1 s after each gesture it prints one decision, as a `[G]` line (class, mean score, votes) and a `Gesture:` line.
 
 If `ps_malloc` fails, Serial will print `ERROR: ps_malloc failed` — verify that PSRAM is set to `OPI PSRAM` in board settings.
 
@@ -470,7 +495,7 @@ python inference_server.py --port COM3         # Windows
 python inference_server.py --port /dev/ttyUSB0 # Linux/macOS
 ```
 
-`inference_server.py` reads only the prediction lines with confidence ≥ 0.90:
+`inference_server.py` reads only the decisions, one per gesture:
 
 ```
 Gesture: Arriba | Confidence: 0.9821
@@ -483,6 +508,8 @@ Gesture: Arriba | Confidence: 0.9821
 ## Roadmap
 
 - [ ] Measure and document on-device inference latency and memory (the firmware prints them; see [On-device latency and memory](#on-device-latency-and-memory))
+- [x] Classify a sliding window every 100 ms with one decision per gesture, instead of back-to-back 1 s windows (simulated on recorded data, not yet run on the board)
+- [ ] Capture gestures done from rest, as in the on-device test, and retrain
 - [x] Evaluate int8 quantization with explicit `input->data.int8[]` handling: 119 KB, same offline accuracy (latency on the chip still to measure)
 - [ ] Extend dataset to 8+ gesture classes
 - [x] Port firmware to PlatformIO for reproducible dependency pinning (built in CI)

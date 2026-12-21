@@ -2,7 +2,7 @@
 
 Copies the two TFLite models and norm_params.npz next to the packaged firmware
 in --dist, writes SHA256SUMS, and writes --notes-out: the hand-written notes
-(--notes) followed by a generated "Files" section with sizes, SHA-256 and the
+(--notes, without its HTML comments) followed by a generated "Files" section with sizes, SHA-256 and the
 esptool commands, taken from the <name>.json files package_firmware.py wrote.
 
 Prints a warning line for every "Not yet measured" left in the notes, so a
@@ -15,6 +15,7 @@ draft with empty result cells is easy to spot in the job log and summary.
 import argparse
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -60,7 +61,8 @@ def main() -> None:
                   info["flash_app"]]
     lines += ["```", ""]
 
-    notes = args.notes.read_text()
+    # HTML comments are notes to the person cutting the release, not release text
+    notes = re.sub(r"<!--.*?-->\s*", "", args.notes.read_text(), flags=re.S)
     args.notes_out.write_text(notes.rstrip("\n") + "\n" + "\n".join(lines))
 
     left = [line.strip() for line in notes.splitlines() if PLACEHOLDER in line.lower()]

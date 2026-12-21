@@ -61,6 +61,12 @@ reproducible across TensorFlow versions and machines, so seeds 2 and 4 landed on
 and two windows higher here. The published block figure stays 98.0 % ± 0.4 %; the
 point of this table is the paired float32/int8 comparison inside each run.
 
+## Firmware image
+
+From the CI build (`pio run`, Arduino-ESP32 2.0.17, same sketch, only the model
+changes): float32 811,545 bytes of flash, int8 486,777 bytes (325 KB less).
+Static RAM is 21,400 bytes in both; the tensor arena is allocated at runtime.
+
 ## Not measured yet
 
 Latency of `Invoke()`, tensor arena actually used and free heap on the ESP32-S3,

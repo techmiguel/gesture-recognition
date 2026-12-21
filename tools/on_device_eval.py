@@ -1,7 +1,8 @@
 """Turn protocol.py sessions into the on-device accuracy report (GR-T1).
 
 Reads one JSON Lines file per person, decides each trial's prediction with the
-rule in protocol.decide() and writes a Markdown report with the confusion matrix
+rule in protocol.decide() (the board's own [G] decision with the current
+firmware) and writes a Markdown report with the confusion matrix
 (true gesture against prediction, plus "no decision"), accuracy per person, the
 no-decision rate and the per-trial data, and a CSV with one row per trial.
 Practice trials and trials cut off by Ctrl+C are left out. Sessions run with the
@@ -23,7 +24,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from protocol import LABELS, THRESHOLD, decide, read_session  # noqa: E402
+from protocol import LABELS, THRESHOLD, read_session, trial_prediction  # noqa: E402
 
 NONE = "no decision"
 
@@ -35,7 +36,7 @@ def score_sessions(sessions, threshold=THRESHOLD):
         for t in s["trials"]:
             if t["practice"] or not t["complete"]:
                 continue
-            pred, score, distinct = decide(t["inferences"], threshold)
+            pred, score, distinct = trial_prediction(s, t, threshold)
             rows.append({
                 "model": s["model"], "person": s["person"], "seed": s["seed"],
                 "trial": t["trial"] + 1, "label": t["label"],
@@ -44,6 +45,8 @@ def score_sessions(sessions, threshold=THRESHOLD):
                 "correct": int(pred == t["label"]),
                 "windows": len(t["inferences"]),
                 "confident_gestures": distinct,
+                "decided_on_board": int(bool(s.get("decides_on_board"))),
+                "decisions": " ".join(f"{c}:{sc:.4f}" for c, sc in t["decisions"]),
                 "inferences": " ".join(f"{c}:{sc:.4f}" for c, sc in t["inferences"]),
             })
     return rows
@@ -96,10 +99,26 @@ def report(sessions, rows, threshold, csv_name, base=None):
         f"({timing['prep']} s announcement, {timing['act']} s to do it, "
         f"{timing['still']} s holding still). Practice trials are not counted.",
         "",
-        f"A trial's prediction comes from the firmware's `[T]` lines that arrived while it ran: "
-        f"inferences below {threshold:.2f} are ignored; the confident gesture with the highest "
-        f"score wins over rest; a trial with only confident rest is rest; a trial with nothing "
-        f"confident is **no decision** and counts as an error in the accuracy.",
+    ]
+    if any(s.get("decides_on_board") for s in sessions):
+        out += [
+            "With the current firmware (sliding window, one decision per gesture), a trial's "
+            "prediction is the board's first `[G]` decision during the trial (or before the next "
+            "one starts); a trial without one is rest, since the board reported no gesture. "
+            "A trial that received no inference at all is **no decision**.",
+            "",
+        ]
+    if not all(s.get("decides_on_board") for s in sessions):
+        out += [
+            f"With the old firmware (back-to-back 1 s windows), a trial's prediction comes from "
+            f"the `[T]` lines that arrived while it ran: "
+            f"inferences below {threshold:.2f} are ignored; the confident gesture with the highest "
+            f"score wins over rest; a trial with only confident rest is rest; a trial with nothing "
+            f"confident is **no decision**.",
+            "",
+        ]
+    out += [
+        "No decision counts as an error in the accuracy.",
         "",
         f"Raw data: the session files below (every serial line with a PC timestamp) and "
         f"[`{csv_name}`]({csv_name}) (one row per trial).",
@@ -125,8 +144,9 @@ def report(sessions, rows, threshold, csv_name, base=None):
         warnings.append(f"{empty} trial(s) received no inference at all (serial or timing problem)")
     multi = sum(r["confident_gestures"] > 1 for r in rows)
     if multi:
-        warnings.append(f"{multi} trial(s) had confident predictions of more than one gesture "
-                        f"(the highest score was kept)")
+        warnings.append(f"{multi} trial(s) had more than one gesture decided or predicted with "
+                        f"confidence (the first decision, or with the old firmware the highest "
+                        f"score, was kept)")
     if warnings:
         out += ["**Check before quoting:**", ""] + [f"- {w}" for w in warnings] + [""]
 
@@ -155,10 +175,10 @@ def report(sessions, rows, threshold, csv_name, base=None):
         out += ["", "Confusion matrix (all persons):", "", confusion(mrows), ""]
 
     out += ["<details><summary>Every trial</summary>", "",
-            "| Model | Person | Trial | True | Predicted | Score | Inferences (class:score) |",
-            "|---|---|---|---|---|---|---|"]
+            "| Model | Person | Trial | True | Predicted | Score | Board decisions | Inferences (class:score) |",
+            "|---|---|---|---|---|---|---|---|"]
     out += [f"| {r['model']} | {r['person']} | {r['trial']} | {r['label']} | {r['prediction']} "
-            f"| {r['score']} | {r['inferences']} |" for r in rows]
+            f"| {r['score']} | {r['decisions']} | {r['inferences']} |" for r in rows]
     out += ["", "</details>", ""]
     return "\n".join(out)
 

@@ -7,6 +7,9 @@
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "gesture_stream.h"   // sliding window + gesture decision (also built on the host)
 
 // Model selection, at build time:
 //   GR_MODEL_INT8 0 (default): float32 model, gesture_model.h (437 KB)
@@ -47,19 +50,39 @@ static const char* GESTURE_NAMES[NUM_CLASSES] = {
     "Abajo", "Arriba", "Derecha", "Izquierda", "Reposo"
 };
 
-// Sensor setup and sampling identical to the capture firmware, so the model
-// sees the same signal it was trained on: 100 Hz, DLPF ~44 Hz, I2C 400 kHz.
-static const uint32_t SAMPLE_INTERVAL_US = 10000;   // 100 Hz
+// Sensor setup identical to the capture firmware, so the model sees the same
+// signal it was trained on: 100 Hz, DLPF ~44 Hz, I2C 400 kHz.
+//
+// Sampling runs in its own task on core 0, every 10 ms (FreeRTOS tick = 1 ms),
+// and hands each sample to loop() (core 1) through a queue. Inference runs every
+// gr::kHop samples on the last WINDOW_SIZE samples (sliding window, see
+// gesture_stream.h), so Invoke() never delays a sample: while it runs, samples
+// wait in the queue. A sample is lost only if the queue fills up (dropped= in
+// the [BENCH] line): one Invoke() longer than the queue (640 ms), or Invoke()
+// longer than the hop (100 ms) on average. If that happens, build with a larger
+// GR_HOP (20 does as well in tools/stream_sim.py; see the README).
+#if configTICK_RATE_HZ != 1000
+#error "the sampler task needs a 1 ms FreeRTOS tick"
+#endif
+static const TickType_t SAMPLE_PERIOD_TICKS = pdMS_TO_TICKS(10);   // 100 Hz
+static const int        SAMPLE_QUEUE_LEN    = 64;                   // 640 ms of samples
 
-MPU6050  mpu;
-float    window_buf[WINDOW_SIZE][NUM_AXES];
-int      window_idx   = 0;
-uint32_t lastSampleUs = 0;
+struct Sample {
+    float    v[NUM_AXES];
+    uint32_t t_us;
+};
+
+MPU6050                                       mpu;
+static QueueHandle_t                          sample_queue    = nullptr;
+static volatile uint32_t                      samples_dropped = 0;   // written by the sampler only
+static gr::SampleRing<WINDOW_SIZE, NUM_AXES>  ring;
+static gr::GestureDecider<NUM_CLASSES>*       decider         = nullptr;
+static const int                              REST_CLASS      = 4;   // "Reposo"
 
 // On-device measurements (task GR-C4). Every inference prints one [T] line and
 // every BENCH_EVERY inferences a [BENCH] summary; tools/bench_summary.py turns a
 // serial log of them into the README table. Times in microseconds.
-static const uint32_t BENCH_EVERY = 10;
+static const uint32_t BENCH_EVERY = 100;   // every 10 s at one inference per 100 ms
 
 struct Stat {
     uint64_t sum = 0;
@@ -70,7 +93,6 @@ struct Stat {
 
 static Stat     pre_stat, invoke_stat;
 static uint32_t inference_count = 0;
-static uint32_t window_start_us = 0;
 
 static void printMemory() {
     Serial.printf(" heap_int_free=%u heap_int_min=%u psram_free=%u arena_used=%u stack_free=%u\n",
@@ -79,6 +101,27 @@ static void printMemory() {
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                   (unsigned)interpreter->arena_used_bytes(),
                   (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+}
+
+// Core 0: one sample every 10 ms, read and scaled exactly as in the capture firmware.
+static void samplerTask(void*) {
+    static const float ACC_SCALE = 1.0f / 16384.0f;
+    static const float GYR_SCALE = 1.0f / 131.0f;
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last_wake, SAMPLE_PERIOD_TICKS);
+        int16_t ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw;
+        mpu.getMotion6(&ax_raw, &ay_raw, &az_raw, &gx_raw, &gy_raw, &gz_raw);
+        Sample s;
+        s.t_us = micros();
+        s.v[0] = ax_raw * ACC_SCALE;
+        s.v[1] = ay_raw * ACC_SCALE;
+        s.v[2] = az_raw * ACC_SCALE;
+        s.v[3] = gx_raw * GYR_SCALE;
+        s.v[4] = gy_raw * GYR_SCALE;
+        s.v[5] = gz_raw * GYR_SCALE;
+        if (xQueueSend(sample_queue, &s, 0) != pdTRUE) samples_dropped++;
+    }
 }
 
 void setup() {
@@ -142,105 +185,107 @@ void setup() {
 #else
     const unsigned model_bytes = gesture_model_int8_tflite_len;
 #endif
-    Serial.printf("[BOOT] model=%s model_bytes=%u arena_size=%u psram_size=%u",
+    decider = new gr::GestureDecider<NUM_CLASSES>(REST_CLASS);
+    sample_queue = xQueueCreate(SAMPLE_QUEUE_LEN, sizeof(Sample));
+    if (!sample_queue ||
+        xTaskCreatePinnedToCore(samplerTask, "imu_sampler", 4096, nullptr,
+                                configMAX_PRIORITIES - 2, nullptr, 0) != pdPASS) {
+        Serial.println("ERROR: sampler task could not start");
+        while (true) { delay(1000); }
+    }
+
+    Serial.printf("[BOOT] model=%s model_bytes=%u arena_size=%u psram_size=%u"
+                  " hop=%d vote_threshold=%.2f end_quiet=%d max_event=%d",
                   GR_MODEL_INT8 ? "int8" : "float32", model_bytes,
-                  (unsigned)TENSOR_ARENA_SIZE, (unsigned)ESP.getPsramSize());
+                  (unsigned)TENSOR_ARENA_SIZE, (unsigned)ESP.getPsramSize(),
+                  gr::kHop, gr::kVoteThreshold, gr::kEndQuiet, gr::kMaxEvent);
     printMemory();
 }
 
 void loop() {
-    uint32_t now = micros();
-    if ((now - lastSampleUs) < SAMPLE_INTERVAL_US) return;
-    lastSampleUs = now;
+    Sample s;
+    if (xQueueReceive(sample_queue, &s, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    ring.push(s.v, s.t_us);
+    if (!ring.window_due(gr::kHop)) return;
 
-    if (window_idx == 0) window_start_us = now;
-
-    int16_t ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw;
-    mpu.getMotion6(&ax_raw, &ay_raw, &az_raw, &gx_raw, &gy_raw, &gz_raw);
-
-    static const float ACC_SCALE = 1.0f / 16384.0f;
-    static const float GYR_SCALE = 1.0f / 131.0f;
-
-    window_buf[window_idx][0] = ax_raw * ACC_SCALE;
-    window_buf[window_idx][1] = ay_raw * ACC_SCALE;
-    window_buf[window_idx][2] = az_raw * ACC_SCALE;
-    window_buf[window_idx][3] = gx_raw * GYR_SCALE;
-    window_buf[window_idx][4] = gy_raw * GYR_SCALE;
-    window_buf[window_idx][5] = gz_raw * GYR_SCALE;
-
-    window_idx = (window_idx + 1) % WINDOW_SIZE;
-
-    if (window_idx == 0) {
-        const uint32_t window_us = now - window_start_us;   // first to last sample
-        const int64_t  t0 = esp_timer_get_time();
-        TfLiteTensor* input = interpreter->input(0);
+    const uint32_t window_us = ring.t_us(WINDOW_SIZE - 1) - ring.t_us(0);   // first to last sample
+    const int64_t  t0 = esp_timer_get_time();
+    TfLiteTensor* input = interpreter->input(0);
 #if GR_MODEL_INT8
-        // int8 model: q = round(x / scale) + zero_point, clipped to int8
-        const float in_scale = input->params.scale;
-        const int   in_zp    = input->params.zero_point;
+    // int8 model: q = round(x / scale) + zero_point, clipped to int8
+    const float in_scale = input->params.scale;
+    const int   in_zp    = input->params.zero_point;
 #endif
-        for (int i = 0; i < WINDOW_SIZE; i++) {
-            for (int j = 0; j < NUM_AXES; j++) {
-                float x = (window_buf[i][j] - NORM_MEAN[j]) / NORM_STD[j];
+    for (int i = 0; i < WINDOW_SIZE; i++) {
+        const float* sample = ring.at(i);   // oldest first
+        for (int j = 0; j < NUM_AXES; j++) {
+            float x = (sample[j] - NORM_MEAN[j]) / NORM_STD[j];
 #if GR_MODEL_INT8
-                int q = (int)lroundf(x / in_scale) + in_zp;
-                input->data.int8[i * NUM_AXES + j] =
-                    (int8_t)(q < -128 ? -128 : (q > 127 ? 127 : q));
+            int q = (int)lroundf(x / in_scale) + in_zp;
+            input->data.int8[i * NUM_AXES + j] =
+                (int8_t)(q < -128 ? -128 : (q > 127 ? 127 : q));
 #else
-                input->data.f[i * NUM_AXES + j] = x;   // float32 model
+            input->data.f[i * NUM_AXES + j] = x;   // float32 model
 #endif
-            }
         }
+    }
 
-        const int64_t t1 = esp_timer_get_time();
-        const TfLiteStatus status = interpreter->Invoke();
-        const int64_t t2 = esp_timer_get_time();
-        const uint32_t pre_us = (uint32_t)(t1 - t0), invoke_us = (uint32_t)(t2 - t1);
-        pre_stat.add(pre_us);
-        invoke_stat.add(invoke_us);
-        inference_count++;
+    const int64_t t1 = esp_timer_get_time();
+    const TfLiteStatus status = interpreter->Invoke();
+    const int64_t t2 = esp_timer_get_time();
+    const uint32_t pre_us = (uint32_t)(t1 - t0), invoke_us = (uint32_t)(t2 - t1);
+    pre_stat.add(pre_us);
+    invoke_stat.add(invoke_us);
+    inference_count++;
 
-        if (status != kTfLiteOk) {
-            Serial.println("ERROR: Invoke failed");
-        } else {
-            TfLiteTensor* output = interpreter->output(0);
+    if (status != kTfLiteOk) {
+        Serial.println("ERROR: Invoke failed");
+    } else {
+        TfLiteTensor* output = interpreter->output(0);
 
-            float max_score       = -1.0f;
-            int   predicted_class = -1;
-            for (int i = 0; i < NUM_CLASSES; i++) {
+        float max_score       = -1.0f;
+        int   predicted_class = -1;
+        for (int i = 0; i < NUM_CLASSES; i++) {
 #if GR_MODEL_INT8
-                float score = (output->data.int8[i] - output->params.zero_point)
-                              * output->params.scale;
+            float score = (output->data.int8[i] - output->params.zero_point)
+                          * output->params.scale;
 #else
-                float score = output->data.f[i];
+            float score = output->data.f[i];
 #endif
-                if (score > max_score) {
-                    max_score       = score;
-                    predicted_class = i;
-                }
-            }
-
-            Serial.printf("[T] n=%u pre_us=%u invoke_us=%u window_us=%u class=%s score=%.4f\n",
-                          (unsigned)inference_count, (unsigned)pre_us, (unsigned)invoke_us,
-                          (unsigned)window_us, GESTURE_NAMES[predicted_class], max_score);
-
-            const float CONFIDENCE_THRESHOLD = 0.90f;
-            if (max_score >= CONFIDENCE_THRESHOLD) {
-                Serial.print("Gesture: ");
-                Serial.print(GESTURE_NAMES[predicted_class]);
-                Serial.print(" | Confidence: ");
-                Serial.println(max_score, 4);
+            if (score > max_score) {
+                max_score       = score;
+                predicted_class = i;
             }
         }
 
-        if (inference_count % BENCH_EVERY == 0) {
-            Serial.printf("[BENCH] n=%u model=%s pre_us_mean=%u pre_us_max=%u invoke_us_mean=%u invoke_us_max=%u",
-                          (unsigned)inference_count, GR_MODEL_INT8 ? "int8" : "float32",
-                          (unsigned)(pre_stat.sum / BENCH_EVERY), (unsigned)pre_stat.max,
-                          (unsigned)(invoke_stat.sum / BENCH_EVERY), (unsigned)invoke_stat.max);
-            printMemory();
-            pre_stat.reset();
-            invoke_stat.reset();
+        // One line per window: what the model saw, before any decision.
+        Serial.printf("[T] n=%u pre_us=%u invoke_us=%u window_us=%u class=%s score=%.4f\n",
+                      (unsigned)inference_count, (unsigned)pre_us, (unsigned)invoke_us,
+                      (unsigned)window_us, GESTURE_NAMES[predicted_class], max_score);
+
+        // One decision per gesture (gesture_stream.h). "Gesture:" lines are what
+        // inference_server.py reads; [G] adds the vote count for tools/protocol.py.
+        gr::Decision d;
+        if (decider->step(predicted_class, max_score, &d)) {
+            Serial.printf("[G] n=%u class=%s score=%.4f votes=%d windows=%d\n",
+                          (unsigned)inference_count, GESTURE_NAMES[d.cls], d.mean_score,
+                          d.votes, d.windows);
+            Serial.print("Gesture: ");
+            Serial.print(GESTURE_NAMES[d.cls]);
+            Serial.print(" | Confidence: ");
+            Serial.println(d.mean_score, 4);
         }
+    }
+
+    if (inference_count % BENCH_EVERY == 0) {
+        Serial.printf("[BENCH] n=%u model=%s pre_us_mean=%u pre_us_max=%u invoke_us_mean=%u invoke_us_max=%u"
+                      " dropped=%u backlog=%u",
+                      (unsigned)inference_count, GR_MODEL_INT8 ? "int8" : "float32",
+                      (unsigned)(pre_stat.sum / BENCH_EVERY), (unsigned)pre_stat.max,
+                      (unsigned)(invoke_stat.sum / BENCH_EVERY), (unsigned)invoke_stat.max,
+                      (unsigned)samples_dropped, (unsigned)uxQueueMessagesWaiting(sample_queue));
+        printMemory();
+        pre_stat.reset();
+        invoke_stat.reset();
     }
 }

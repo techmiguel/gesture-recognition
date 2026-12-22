@@ -537,8 +537,10 @@ def report(args, exe, results, hop):
             out.append(f"| {t['index']} | {ss.CLASSES[t['label']]} | {fmt(t['sim'])} | {fmt(t['fw'])} |")
         out.append("")
     if mism:
-        out.append("Windows where the class differs from the host: "
-                   + ", ".join(str(w) for r in results for w in r["class_mismatch"][:20]) + "")
+        out.append("Windows where the class differs from the host (inference number within each "
+                   "QEMU run, first 20 per run): "
+                   + "; ".join(", ".join(str(w) for w in r["class_mismatch"][:20])
+                               for r in results if r["class_mismatch"]) + ".")
         out.append("")
     out.append("Not measured on the board: timing in QEMU is an instruction count, not cycles.")
     return "\n".join(out), ok

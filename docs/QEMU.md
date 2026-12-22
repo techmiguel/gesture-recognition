@@ -21,7 +21,12 @@ So the unmodified firmware boots, allocates the arena and stops at `ERROR: MPU60
 - `qemu_run.py boot --image <factory image>`: the release image boots up to the sensor check.
 - `qemu_run.py stream --model float32|int8 --image <factory image of the *_qemu env>`: replays the trial streams of `tools/stream_sim.py` (same holdout windows, same rest, same seed) and compares, on the same input, the firmware with the host pipeline window by window, decision by decision, and each trial's outcome with the published simulation. `--check` fails on dropped samples or on a trial decided differently from the simulation; `--exact` also requires every window and decision to match the host.
 
-Results of the full run (201 trials, both models): `server_python_capture_data/results/qemu_*.md`.
+Results of the full run (201 trials, both models): `server_python_capture_data/results/qemu.md`. In short:
+
+- **float32**: every one of the 10,200 windows gets the host's class (scores equal to the 4 decimals the firmware prints), every decision is the host's, and 197/201 trials are correct, as in the published simulation, with the same decided classes in all 201.
+- **int8**: the same 197/201 and the same decided classes in all 201 trials, but the window scores are not the host's: 38 of 10,200 windows get another class and 1,748 differ by more than 0.01, so decisions sometimes come a window earlier or later or with other vote counts. The difference stays with LiteRT's reference kernels, so it is not an x86 optimization; it is in how TFLite Micro (TensorFlowLite_ESP32 1.0.0) computes the int8 ops, not pinned down further. CI checks int8 on trial outcomes only (no `--exact`).
+- **Memory**: arena 28.7 KB (float32) and 9.6 KB (int8) of the 300 KB allocated; 322 KB of internal heap and 7.7 MB of PSRAM left; about 30 KB of the 32 KB loop stack unused.
+- **Time**: about 42.3 M instructions per `Invoke()` with either model, so at least 176 ms at 240 MHz: longer than the 100 ms hop. On the board the sample queue will fill and samples will be dropped (with `--shift 2`, 40 % of them, and each window then spans about 1.7 s instead of 1 s). GR-C4 measures the real figure.
 
 ## Time in QEMU
 

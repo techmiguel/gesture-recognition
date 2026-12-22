@@ -1,0 +1,130 @@
+# Inference firmware in Espressif's QEMU (ESP32-S3), no board: tools/qemu_run.py.
+#
+# Per model:
+#   1. builds the board firmware and its QEMU test build (*_qemu env: same sketch,
+#      MPU6050 driver replaced by recorded samples on UART1) and packages both as
+#      the release does;
+#   2. boots the unmodified board image: it must reach the MPU6050 check and stop
+#      there (QEMU's ESP32-S3 has no I2C controller);
+#   3. replays the trial streams of tools/stream_sim.py on the test build and fails
+#      unless every window's class and every decision match the host pipeline on
+#      the same input and no sample was dropped.
+# The report (memory, Invoke() instruction count, per-trial outcome against the
+# published simulation) goes to the job summary; UART logs are kept as artifacts.
+#
+# Push / pull request: the first 10 trials of each class. Manual run: choose the
+# number (0 = all 201).
+name: QEMU
+
+on:
+  push:
+    paths:
+      - esp32s3_inference/**
+      - server_python_capture_data/*.tflite
+      - server_python_capture_data/data_*.csv
+      - server_python_capture_data/norm_params.npz
+      - tools/qemu_run.py
+      - tools/stream_sim.py
+      - tools/protocol.py
+      - tests/host/**
+      - .github/release/package_firmware.py
+      - .github/workflows/qemu.yml
+  pull_request:
+    paths:
+      - esp32s3_inference/**
+      - server_python_capture_data/*.tflite
+      - server_python_capture_data/data_*.csv
+      - server_python_capture_data/norm_params.npz
+      - tools/qemu_run.py
+      - tools/stream_sim.py
+      - tools/protocol.py
+      - tests/host/**
+      - .github/release/package_firmware.py
+      - .github/workflows/qemu.yml
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: "First N trials of each class (0 = all 201)"
+        default: "10"
+
+permissions:
+  contents: read
+
+env:
+  PLATFORMIO_VERSION: "6.2.0"
+  ESPTOOL_VERSION: "4.8.1"
+  # Espressif's QEMU fork, the build ESP-IDF's tools.json pins (same SHA-256)
+  QEMU_RELEASE: esp-develop-9.2.2-20260417
+  QEMU_ARCHIVE: qemu-xtensa-softmmu-esp_develop_9.2.2_20260417-x86_64-linux-gnu.tar.xz
+  QEMU_SHA256: 0eecb2a34a5586c0e59110f77b9343b7b336e82fdb0e1a30e1dc1bab8a547e35
+
+jobs:
+  qemu:
+    name: QEMU (${{ matrix.model }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: float32
+            env: esp32s3_inference
+          - model: int8
+            env: esp32s3_inference_int8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-esp32s3_inference-${{ hashFiles('esp32s3_inference/platformio.ini') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/qemu
+          key: ${{ env.QEMU_RELEASE }}
+      - run: pip install -r tests/requirements.txt "platformio==${PLATFORMIO_VERSION}" "esptool==${ESPTOOL_VERSION}"
+      - name: Espressif QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libslirp0
+          if [ ! -x ~/qemu/bin/qemu-system-xtensa ]; then
+            curl -sSfL -o /tmp/qemu.tar.xz \
+              "https://github.com/espressif/qemu/releases/download/${QEMU_RELEASE}/${QEMU_ARCHIVE}"
+            echo "${QEMU_SHA256}  /tmp/qemu.tar.xz" | sha256sum -c -
+            mkdir -p ~/qemu
+            tar -xJf /tmp/qemu.tar.xz -C ~/qemu --strip-components=1
+          fi
+          ~/qemu/bin/qemu-system-xtensa --version
+          echo "QEMU=$HOME/qemu/bin/qemu-system-xtensa" >> "$GITHUB_ENV"
+      - name: Build (board firmware and QEMU test build)
+        working-directory: esp32s3_inference
+        run: pio run -e ${{ matrix.env }} -e ${{ matrix.env }}_qemu
+      - name: Package (as the release does)
+        run: |
+          for e in ${{ matrix.env }} ${{ matrix.env }}_qemu; do
+            python .github/release/package_firmware.py --project esp32s3_inference \
+              --env "$e" --name "$e" --out build/qemu > /dev/null
+          done
+      - name: Unmodified firmware boots up to the sensor
+        run: python tools/qemu_run.py boot --image build/qemu/${{ matrix.env }}-factory.bin --out build/qemu/boot.md
+      - name: Recorded streams on the firmware
+        run: >-
+          python tools/qemu_run.py stream --model ${{ matrix.model }}
+          --image build/qemu/${{ matrix.env }}_qemu-factory.bin
+          --trials ${{ github.event.inputs.trials || '10' }} --jobs 4 --check
+          --out build/qemu/stream.md --json build/qemu/stream.json --log-dir build/qemu/logs
+      - name: Summary
+        if: always()
+        run: cat build/qemu/boot.md build/qemu/stream.md >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-${{ matrix.model }}
+          path: |
+            build/qemu/*.md
+            build/qemu/*.json
+            build/qemu/logs/
+          retention-days: 14

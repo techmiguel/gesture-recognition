@@ -89,7 +89,8 @@ jobs:
       - name: Espressif QEMU
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libslirp0
+          sudo apt-get install -y -q --no-install-recommends \
+            libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0
           if [ ! -x ~/qemu/bin/qemu-system-xtensa ]; then
             curl -sSfL -o /tmp/qemu.tar.xz \
               "https://github.com/espressif/qemu/releases/download/${QEMU_RELEASE}/${QEMU_ARCHIVE}"

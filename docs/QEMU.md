@@ -33,7 +33,7 @@ At 1 ns per instruction the emulated CPU is fast enough that no sample is droppe
 
 ```bash
 # Espressif QEMU: the archive and SHA-256 are in .github/workflows/qemu.yml
-# (on Ubuntu it also needs libslirp0)
+# (on Ubuntu: apt install libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0)
 export QEMU=/path/to/qemu/bin/qemu-system-xtensa
 pip install -r tests/requirements.txt platformio==6.2.0 esptool==4.8.1
 (cd esp32s3_inference && pio run -e esp32s3_inference_qemu)

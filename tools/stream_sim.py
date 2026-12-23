@@ -225,16 +225,25 @@ class TFLiteModel:
 
 # ── Simulation ───────────────────────────────────────────────────────────────
 
+def make_trials(X_test, y_test, chunks, bias, mode, seed=0):
+    """The trial streams of simulate(), in order, as (stream, seg_end, label, phase):
+    phase is the start of the back-to-back windowing. tools/qemu_run.py replays the
+    same streams on the firmware."""
+    rng = np.random.default_rng(seed)
+    trials = []
+    for window, label in zip(X_test, y_test):
+        stream, seg_end = make_trial(rng, window, chunks, mode, bias)
+        trials.append((stream, seg_end, int(label), int(rng.integers(WINDOW))))
+    return trials
+
+
 def simulate(predict, exe, X_test, y_test, chunks, bias, mode, seed=0, hop=None):
     """Per-trial results of both windowings for one model and one stream mode."""
     hop = hop or hop_from_header()
-    rng = np.random.default_rng(seed)
     trials, sliding_probs = [], []
-    for window, label in zip(X_test, y_test):
-        stream, seg_end = make_trial(rng, window, chunks, mode, bias)
+    for stream, seg_end, label, phase in make_trials(X_test, y_test, chunks, bias, mode, seed):
         ends, wins = sliding_windows(stream, hop)
         sliding_probs.append(predict(wins))
-        phase = int(rng.integers(WINDOW))
         old_ends = np.arange(WINDOW + phase, len(stream) + 1, WINDOW)
         old_probs = predict(np.stack([stream[e - WINDOW:e] for e in old_ends]))
         old_pred, _, _ = old_decide([(CLASSES[int(p.argmax())], float(p.max())) for p in old_probs])

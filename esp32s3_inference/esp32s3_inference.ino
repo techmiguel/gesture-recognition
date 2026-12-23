@@ -72,7 +72,12 @@ struct Sample {
     uint32_t t_us;
 };
 
+#if GR_IMU_SOURCE_UART
+#include "imu_uart.h"
+gr::UartImu                                   mpu;   // QEMU test build: recorded samples on UART1
+#else
 MPU6050                                       mpu;
+#endif
 static QueueHandle_t                          sample_queue    = nullptr;
 static volatile uint32_t                      samples_dropped = 0;   // written by the sampler only
 static gr::SampleRing<WINDOW_SIZE, NUM_AXES>  ring;
